@@ -1,0 +1,17 @@
+node_modules/
+.pnpm-store/
+.turbo/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+*.log
+*.tgz
+.eslintcache
+.cache/
+.vite/
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

@@ -1,0 +1,95 @@
+import { generateId } from '@jasw/tracker-sdk-utils';
+import { getStorage, safeRead, safeWrite } from './storage';
+import type { StorageLike } from './types';
+
+const DEVICE_KEY = '_tracker_device_id';
+const SESSION_KEY_PREFIX = '_tracker_session_id_';
+const SESSION_TIME_KEY_PREFIX = '_tracker_session_last_seen_';
+const SESSION_TIMEOUT = 30 * 60 * 1000;
+
+/** 由 ContextManager 提供给事件信封的设备与会话标识。 */
+export interface TrackingContext {
+  readonly device_id: string;
+  readonly session_id: string;
+}
+
+/**
+ * 按 namespace 缓存的上下文管理器。
+ *
+ * `appId` 作为 namespace：同一应用的多个 Tracker 实例共享 device/session ID，不同应用
+ * 使用独立的 session 存储键。存储不可用时由 getStorage 提供内存实现。
+ * 时间复杂度：每次获取上下文 O(1)。
+ */
+export class ContextManager {
+  private static readonly instances = new Map<string, ContextManager>();
+  private readonly localStorage: StorageLike;
+  private readonly sessionStorage: StorageLike;
+  private readonly sessionKey: string;
+  private readonly sessionTimeKey: string;
+  private deviceId: string;
+  private sessionId: string;
+
+  /**
+   * 获取指定 app namespace 的共享管理器。
+   * 同一页面中的多个 Tracker 会复用标识，但不同 appId 使用独立 session 键。
+   */
+  static getInstance(namespace: string): ContextManager {
+    const normalized = namespace || 'default';
+    const existing = ContextManager.instances.get(normalized);
+    if (existing) {
+      return existing;
+    }
+    const manager = new ContextManager(normalized);
+    ContextManager.instances.set(normalized, manager);
+    return manager;
+  }
+
+  /**
+   * 创建管理器；存储参数主要用于测试或宿主自行提供存储实现的场景。
+   */
+  constructor(namespace: string, localStorage?: StorageLike, sessionStorage?: StorageLike) {
+    this.localStorage = localStorage ?? getStorage('local');
+    this.sessionStorage = sessionStorage ?? getStorage('session');
+    this.sessionKey = `${SESSION_KEY_PREFIX}${namespace}`;
+    this.sessionTimeKey = `${SESSION_TIME_KEY_PREFIX}${namespace}`;
+    this.deviceId = this.readDeviceId();
+    this.sessionId = this.readSessionId(Date.now());
+  }
+
+  /** 读取当前上下文，必要时按 30 分钟无活动规则轮换 session_id。 */
+  getContext(now = Date.now()): TrackingContext {
+    this.sessionId = this.readSessionId(now);
+    return {
+      device_id: this.deviceId,
+      session_id: this.sessionId,
+    };
+  }
+
+  /** 更新当前 session 的最后活动时间；Tracker 在事件成功入队后调用。 */
+  touch(now = Date.now()): void {
+    safeWrite(this.sessionStorage, this.sessionTimeKey, String(now));
+  }
+
+  private readDeviceId(): string {
+    const stored = safeRead(this.localStorage, DEVICE_KEY);
+    if (stored && stored.length > 0) {
+      return stored;
+    }
+    const generated = generateId(12);
+    safeWrite(this.localStorage, DEVICE_KEY, generated);
+    return generated;
+  }
+
+  private readSessionId(now: number): string {
+    // ID 和最后活动时间分开存储，只有连续 30 分钟没有事件才轮换会话。
+    const storedId = safeRead(this.sessionStorage, this.sessionKey);
+    const storedTime = Number(safeRead(this.sessionStorage, this.sessionTimeKey));
+    if (storedId && Number.isFinite(storedTime) && now - storedTime <= SESSION_TIMEOUT) {
+      return storedId;
+    }
+    const generated = generateId(12);
+    safeWrite(this.sessionStorage, this.sessionKey, generated);
+    safeWrite(this.sessionStorage, this.sessionTimeKey, String(now));
+    return generated;
+  }
+}

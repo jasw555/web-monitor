@@ -1,0 +1,8 @@
+node_modules
+.pnpm-store
+.turbo
+dist
+build
+coverage
+pnpm-lock.yaml
+*.min.js

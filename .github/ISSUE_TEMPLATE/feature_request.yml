@@ -1,0 +1,40 @@
+name: 功能建议
+description: 提议一个有明确使用场景的新功能
+title: '[Feature] '
+labels:
+  - enhancement
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的问题
+      description: 请描述当前遇到的限制，以及它影响了什么场景。
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案
+      description: 请描述期望的 API、配置或行为，也可以提供示例代码。
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 已考虑的替代方案
+      description: 说明现有 API、手动实现或其他方案为什么不能满足需求。
+
+  - type: textarea
+    id: impact
+    attributes:
+      label: 兼容性与隐私影响
+      description: 请说明对包体积、浏览器兼容性、性能、采样和隐私的潜在影响。
+
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: 参与实现
+      options:
+        - label: 如果方案获认可，我愿意协助实现或提交 Pull Request。

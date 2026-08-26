@@ -1,0 +1,82 @@
+name: Bug 报告
+description: 报告一个可以复现的问题
+title: '[Bug] '
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请先确认问题没有在最新版本中修复，并删除下面示例中的占位内容。
+
+  - type: input
+    id: sdk-version
+    attributes:
+      label: SDK 版本
+      description: 例如 0.1.0。
+      placeholder: 0.1.0
+    validations:
+      required: true
+
+  - type: input
+    id: browser
+    attributes:
+      label: 浏览器与版本
+      description: 请填写浏览器、版本和操作系统。
+      placeholder: Chrome 120 / macOS 14
+    validations:
+      required: true
+
+  - type: dropdown
+    id: framework
+    attributes:
+      label: 使用场景
+      options:
+        - 原生 JavaScript / TypeScript
+        - React
+        - Vue
+        - Nuxt / Next
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤
+      description: 请提供最小复现步骤或仓库链接。
+      placeholder: |
+        1. 初始化 Tracker...
+        2. 注册插件...
+        3. 调用某个 API...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志或请求信息
+      description: 可以附上脱敏后的控制台日志和请求状态。请勿粘贴 token、Cookie、完整用户 URL 或用户数据。
+      render: text
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 隐私确认
+      options:
+        - label: 我已确认内容中不包含密钥、Cookie、token、真实用户数据或未脱敏的敏感 URL。
+          required: true
