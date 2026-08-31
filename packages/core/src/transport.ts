@@ -5,14 +5,15 @@ import type { ReportEvent, Result } from './types';
 export interface TransportOptions {
   readonly reportUrl: string;
   readonly appId: string;
+  /** 页面隐藏时优先使用 Beacon；普通刷新保持 fetch 的可确认与可取消语义。 */
+  readonly preferBeacon?: boolean;
 }
 
 /**
- * 发送单批事件，优先 Beacon，失败后降级到可取消 fetch。
+ * 发送单批事件：普通刷新优先 fetch，页面隐藏时优先 Beacon。
  *
- * Beacon 返回 `true` 只代表浏览器接受了数据，不代表服务端已经处理；返回 `false` 或
- * 当前环境没有 Beacon 时才使用 fetch。fetch 会检查 HTTP 状态，并把取消、网络异常和
- * 非 2xx 响应转换为 `TrackerError`。
+ * hidden 路径中 Beacon 返回 false/不可用才使用 fetch；普通路径只有 fetch API 不存在
+ * 时才尝试 Beacon。一旦 fetch 已发起，失败不会再补发 Beacon，以免取消失效或重复上报。
  * 时间复杂度：O(n)，n 为批次内事件数量；网络耗时不计入 CPU 复杂度。
  */
 export async function sendBatch(
@@ -28,9 +29,9 @@ export async function sendBatch(
   try {
     body = JSON.stringify({ app_id: options.appId, events });
   } catch (cause: unknown) {
-    return err(toTrackerError('NETWORK_ERROR', '上报数据无法序列化', cause));
+    return err(toTrackerError('INVALID_EVENT', '上报数据无法序列化', cause));
   }
-  if (tryBeacon(options.reportUrl, body)) {
+  if (options.preferBeacon === true && tryBeacon(options.reportUrl, body)) {
     return ok(undefined);
   }
 
@@ -41,6 +42,7 @@ export async function sendBatch(
     fetchFunction = undefined;
   }
   if (typeof fetchFunction !== 'function') {
+    if (options.preferBeacon !== true && tryBeacon(options.reportUrl, body)) return ok(undefined);
     return err(toTrackerError('UNSUPPORTED_TRANSPORT', '当前环境不支持 Beacon 或 fetch'));
   }
 
@@ -75,7 +77,9 @@ function tryBeacon(reportUrl: string, body: string): boolean {
     if (!navigatorObject || typeof navigatorObject.sendBeacon !== 'function') {
       return false;
     }
-    const blob = typeof Blob === 'function' ? new Blob([body], { type: 'application/json' }) : body;
+    // text/plain;charset=UTF-8 属于 CORS safelisted Content-Type，降低 hidden 阶段预检风险。
+    const blob =
+      typeof Blob === 'function' ? new Blob([body], { type: 'text/plain;charset=UTF-8' }) : body;
     return navigatorObject.sendBeacon(reportUrl, blob);
   } catch {
     return false;

@@ -2,7 +2,9 @@
  * 浏览器存储的最小接口，便于在 SSR、隐私模式和单元测试中注入安全实现。
  */
 export interface StorageLike {
+  readonly length?: number;
   getItem(key: string): string | null;
+  key?(index: number): string | null;
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
 }
@@ -35,9 +37,12 @@ export function getStorage(kind: 'local' | 'session'): StorageLike {
   try {
     const candidate = kind === 'local' ? globalThis.localStorage : globalThis.sessionStorage;
     if (!candidate) return fallback;
-    const probeKey = '__jasw_tracker_probe__';
+    // 随机化探针并恢复潜在旧值，避免删除宿主恰好使用的同名数据。
+    const probeKey = `__jasw_tracker_probe_${Date.now()}_${Math.random().toString(36).slice(2)}__`;
+    const previous = candidate.getItem(probeKey);
     candidate.setItem(probeKey, '1');
-    candidate.removeItem(probeKey);
+    if (previous === null) candidate.removeItem(probeKey);
+    else candidate.setItem(probeKey, previous);
     return candidate;
   } catch {
     return fallback;

@@ -17,7 +17,7 @@
 
 ## SDK 的隐私边界
 
-SDK 默认只采集已注册插件产生的事件，不会因为导入模块而自动注册监听器。默认 URL 过滤 `password`、`token` 和 `secret` 查询参数，并将对应值替换为 `[REDACTED]`。
+SDK 默认只采集已注册插件产生的事件，不会因为导入模块而自动注册监听器。默认 URL 会过滤普通 query、SPA hash query 和错误堆栈 URL 中的 `password`、`token`、`secret`、`access_token`、`id_token`、`authorization`、`api_key` 等参数，并将对应值替换为 `[REDACTED]`。
 
 这不是完整的隐私防护措施。接入方仍需负责：
 

@@ -9,6 +9,8 @@ export type {
   EventInput,
   FlushResult,
   JsonObject,
+  JsonPrimitive,
+  JsonValue,
   PluginContext,
   ReportEvent,
   Result,

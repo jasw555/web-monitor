@@ -1,29 +1,27 @@
-/**
- * 采集 Web Vitals 和导航阶段耗时。
- *
- * 插件入口只保留与 core 兼容的最小类型，避免按需使用性能采集时引入额外运行时依赖。
- */
-/** 传给 Tracker.report 的最小事件结构。 */
-export interface EventInput {
-  readonly event_type: string;
-  readonly payload?: Record<string, unknown>;
-  readonly tags?: Record<string, unknown>;
-  readonly extra?: Record<string, unknown>;
+/** 采集标准 Web Vitals 与 Navigation Timing。 */
+export type JsonPrimitive = string | number | boolean | null;
+export type JsonValue = JsonPrimitive | JsonObject | readonly JsonValue[];
+export interface JsonObject {
+  [key: string]: JsonValue;
 }
 
-/** 与 core 错误形状兼容的插件错误。 */
+export interface EventInput {
+  readonly event_type: string;
+  readonly payload?: JsonObject;
+  readonly tags?: JsonObject;
+  readonly extra?: JsonObject;
+}
+
 export interface TrackerError {
   readonly code: string;
   readonly message: string;
   readonly cause?: unknown;
 }
 
-/** 与 core.Result 兼容的同步上报结果。 */
 export type ReportResult =
   | { readonly ok: true; readonly value: void }
   | { readonly ok: false; readonly error: TrackerError };
 
-/** 插件接入 Tracker 的上下文，监听器由 Tracker 统一回收。 */
 export interface PluginContext {
   readonly report: (input: EventInput) => ReportResult;
   readonly addListener: (
@@ -34,20 +32,35 @@ export interface PluginContext {
   ) => () => void;
 }
 
-/** 这里复制 core 的最小插件契约，保持子路径类型独立。 */
 export interface TrackerPlugin {
   readonly name: string;
   apply(context: PluginContext): void | (() => void);
 }
 
-type MetricName = 'fcp' | 'lcp' | 'cls' | 'fid';
-
-/** 把浏览器 entry 映射为一个可上报的指标。 */
-interface MetricSpec {
-  readonly entryType: string;
-  readonly metric: MetricName;
-  readonly getValue: (entry: PerformanceEntry) => number | null;
+interface FinalMetricCandidate {
+  readonly value: number;
+  readonly startTime: number;
+  readonly duration: number;
 }
+
+interface VitalState {
+  readonly observers: PerformanceObserver[];
+  readonly drains: Array<() => void>;
+  readonly seen: Map<string, Set<number>>;
+  latestLcp: FinalMetricCandidate | null;
+  lcpFinalized: boolean;
+  clsSupported: boolean;
+  clsLastReportedValue: number | null;
+  clsSawEntry: boolean;
+  clsSessionValue: number;
+  clsSessionFirstTime: number;
+  clsSessionLastTime: number;
+  clsMaxValue: number;
+  clsMaxStartTime: number;
+  navigationType: 'navigate' | 'bfcache_restore';
+}
+
+const MAX_SEEN_PER_METRIC = 512;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -60,255 +73,368 @@ function finiteNumber(value: unknown): number | null {
 function nonNegativeDuration(end: unknown, start: unknown): number | null {
   const endValue = finiteNumber(end);
   const startValue = finiteNumber(start);
-  if (endValue === null || startValue === null) {
-    return null;
-  }
-
-  return Math.max(0, endValue - startValue);
+  return endValue === null || startValue === null ? null : Math.max(0, endValue - startValue);
 }
 
 function reportMetric(
   context: PluginContext,
   metric: string,
   value: number,
-  extra: Record<string, unknown> = {},
+  extra: JsonObject = {},
 ): void {
   try {
     context.report({
       event_type: 'performance',
-      payload: {
-        metric,
-        value,
-        ...extra,
-      },
+      payload: { metric, value, ...extra },
     });
   } catch {
-    // 指标上报失败时跳过当前值，Observer 仍继续监听后续 entry。
+    // 性能采集不得影响页面主流程或其余 Observer。
   }
 }
 
-const METRIC_SPECS: readonly MetricSpec[] = [
-  {
-    entryType: 'paint',
-    metric: 'fcp',
-    getValue: (entry) => {
-      if (entry.name !== 'first-contentful-paint') {
-        return null;
-      }
-      return finiteNumber(entry.startTime);
-    },
-  },
-  {
-    entryType: 'largest-contentful-paint',
-    metric: 'lcp',
-    getValue: (entry) => finiteNumber(entry.startTime),
-  },
-  {
-    entryType: 'layout-shift',
-    metric: 'cls',
-    getValue: (entry) => {
-      if (!isRecord(entry) || entry.hadRecentInput === true) {
-        return null;
-      }
-      return finiteNumber(entry.value);
-    },
-  },
-  {
-    entryType: 'first-input',
-    metric: 'fid',
-    getValue: (entry) => {
-      if (!isRecord(entry)) {
-        return null;
-      }
-      return nonNegativeDuration(entry.processingStart, entry.startTime);
-    },
-  },
-];
+function isSeen(state: VitalState, metric: string, startTime: number): boolean {
+  return state.seen.get(metric)?.has(startTime) ?? false;
+}
 
 /**
- * 采集 Web Vitals 与 Navigation Timing。
- *
- * 每类 PerformanceEntry 使用独立 Set 按 startTime 去重，覆盖 bfcache 恢复时浏览器
- * 重复返回 buffered entry 的情况。Observer 回调按本次 entry 数量线性处理，Set 查询
- * 平均为 O(1)。
+ * 记录 entry.startTime，并限制每类指标最多保留 512 个值。
+ * Set 查询平均 O(1)，达到上限后删除最早插入项也是 O(1)。
  */
+function markSeen(state: VitalState, metric: string, startTime: number): void {
+  let entries = state.seen.get(metric);
+  if (!entries) {
+    entries = new Set<number>();
+    state.seen.set(metric, entries);
+  }
+  if (entries.has(startTime)) return;
+  if (entries.size >= MAX_SEEN_PER_METRIC) {
+    const oldest = entries.values().next().value as number | undefined;
+    if (oldest !== undefined) entries.delete(oldest);
+  }
+  entries.add(startTime);
+}
+
+function resetVitalsForBfcache(state: VitalState): void {
+  state.latestLcp = null;
+  state.lcpFinalized = false;
+  state.clsLastReportedValue = null;
+  state.clsSawEntry = false;
+  state.clsSessionValue = 0;
+  state.clsSessionFirstTime = 0;
+  state.clsSessionLastTime = 0;
+  state.clsMaxValue = 0;
+  state.clsMaxStartTime = 0;
+  state.navigationType = 'bfcache_restore';
+}
+
+function finalizeLcp(state: VitalState, context: PluginContext): void {
+  if (state.lcpFinalized) return;
+  state.lcpFinalized = true;
+  const candidate = state.latestLcp;
+  if (!candidate) return;
+  reportMetric(context, 'lcp', candidate.value, {
+    start_time: candidate.startTime,
+    duration: candidate.duration,
+    is_final: true,
+    navigation_type: state.navigationType,
+  });
+}
+
+function finalizeCls(state: VitalState, context: PluginContext): void {
+  if (!state.clsSupported || state.clsLastReportedValue === state.clsMaxValue) return;
+  state.clsLastReportedValue = state.clsMaxValue;
+  reportMetric(context, 'cls', state.clsMaxValue, {
+    start_time: state.clsMaxStartTime,
+    is_final: true,
+    navigation_type: state.navigationType,
+  });
+}
+
+function finalizeVitals(state: VitalState, context: PluginContext): void {
+  drainObservers(state);
+  finalizeLcp(state, context);
+  finalizeCls(state, context);
+}
+
+function drainObservers(state: VitalState): void {
+  for (const drain of state.drains) drain();
+}
+
+/**
+ * 按 Web Vitals 定义维护 CLS 最大 session window：窗口最多 5 秒，且相邻布局
+ * 偏移小于 1 秒。边界必须使用严格小于，否则恰好 1 秒或 5 秒的 entry 会被错误
+ * 合并进上一个窗口。单条 entry 处理为 O(1)。
+ */
+function consumeClsEntry(state: VitalState, entry: PerformanceEntry): void {
+  if (!isRecord(entry) || entry.hadRecentInput === true) return;
+  const value = finiteNumber(entry.value);
+  const startTime = finiteNumber(entry.startTime);
+  if (value === null || startTime === null || isSeen(state, 'cls', startTime)) return;
+  markSeen(state, 'cls', startTime);
+
+  const continuesWindow =
+    state.clsSawEntry &&
+    startTime - state.clsSessionLastTime < 1_000 &&
+    startTime - state.clsSessionFirstTime < 5_000;
+  if (continuesWindow) {
+    state.clsSessionValue += value;
+    state.clsSessionLastTime = startTime;
+  } else {
+    state.clsSawEntry = true;
+    state.clsSessionValue = value;
+    state.clsSessionFirstTime = startTime;
+    state.clsSessionLastTime = startTime;
+  }
+
+  if (state.clsSessionValue > state.clsMaxValue) {
+    state.clsMaxValue = state.clsSessionValue;
+    state.clsMaxStartTime = state.clsSessionFirstTime;
+  }
+}
+
+function consumeLcpEntry(state: VitalState, entry: PerformanceEntry): void {
+  const startTime = finiteNumber(entry.startTime);
+  if (startTime === null || isSeen(state, 'lcp', startTime) || state.lcpFinalized) return;
+  markSeen(state, 'lcp', startTime);
+  if (!state.latestLcp || startTime >= state.latestLcp.startTime) {
+    state.latestLcp = {
+      value: startTime,
+      startTime,
+      duration: finiteNumber(entry.duration) ?? 0,
+    };
+  }
+}
+
+function consumeImmediateMetric(
+  state: VitalState,
+  context: PluginContext,
+  metric: 'fcp' | 'fid',
+  entry: PerformanceEntry,
+): void {
+  const startTime = finiteNumber(entry.startTime);
+  if (startTime === null || isSeen(state, metric, startTime)) return;
+  let value: number | null = null;
+  if (metric === 'fcp') {
+    if (entry.name !== 'first-contentful-paint') return;
+    value = startTime;
+  } else if (isRecord(entry)) {
+    value = nonNegativeDuration(entry.processingStart, entry.startTime);
+  }
+  if (value === null) return;
+  markSeen(state, metric, startTime);
+  reportMetric(context, metric, value, {
+    start_time: startTime,
+    duration: finiteNumber(entry.duration) ?? 0,
+  });
+}
+
+function supportedEntryTypes(): Set<string> | null {
+  try {
+    const types = PerformanceObserver.supportedEntryTypes;
+    return Array.isArray(types) ? new Set(types) : null;
+  } catch {
+    return null;
+  }
+}
+
+function installObserver(
+  state: VitalState,
+  entryType: string,
+  callback: (entry: PerformanceEntry) => void,
+): boolean {
+  let observer: PerformanceObserver;
+  try {
+    observer = new PerformanceObserver((list) => {
+      try {
+        for (const entry of list.getEntries()) callback(entry);
+      } catch {
+        // 非标准 entry 只丢弃当前批次。
+      }
+    });
+  } catch {
+    return false;
+  }
+
+  try {
+    observer.observe({ type: entryType, buffered: true });
+  } catch {
+    try {
+      observer.observe({ entryTypes: [entryType] });
+    } catch {
+      try {
+        observer.disconnect();
+      } catch {
+        // 兼容缺少完整 Observer 实现的旧 WebView。
+      }
+      return false;
+    }
+  }
+  state.observers.push(observer);
+  state.drains.push(() => {
+    try {
+      for (const entry of observer.takeRecords()) callback(entry);
+    } catch {
+      // 某些旧实现不支持 takeRecords，等待正常回调即可。
+    }
+  });
+  return true;
+}
+
+function installObservers(state: VitalState, context: PluginContext): void {
+  if (typeof PerformanceObserver === 'undefined') return;
+  const supported = supportedEntryTypes();
+  const supports = (type: string): boolean => !supported || supported.has(type);
+
+  if (supports('paint')) {
+    installObserver(state, 'paint', (entry) =>
+      consumeImmediateMetric(state, context, 'fcp', entry),
+    );
+  }
+  if (supports('largest-contentful-paint')) {
+    installObserver(state, 'largest-contentful-paint', (entry) => consumeLcpEntry(state, entry));
+  }
+  if (supports('layout-shift')) {
+    state.clsSupported = installObserver(state, 'layout-shift', (entry) =>
+      consumeClsEntry(state, entry),
+    );
+  }
+  if (supports('first-input')) {
+    installObserver(state, 'first-input', (entry) =>
+      consumeImmediateMetric(state, context, 'fid', entry),
+    );
+  }
+}
+
+/** 采集 Web Vitals 与 Navigation Timing；每次 apply 都拥有独立采集状态。 */
 export class PerformancePlugin implements TrackerPlugin {
   public readonly name = 'performance';
 
-  private cleanup: (() => void) | null = null;
-
-  private readonly observers: PerformanceObserver[] = [];
-
-  private readonly seenEntryStartTimes = new Map<string, Set<number>>();
-
-  /** 采集当前页面已有的导航数据，并安装可用的 Web Vitals Observer。 */
   public apply(context: PluginContext): void | (() => void) {
-    if (this.cleanup) {
-      return this.cleanup;
-    }
-
+    const state: VitalState = {
+      observers: [],
+      drains: [],
+      seen: new Map(),
+      latestLcp: null,
+      lcpFinalized: false,
+      clsSupported: false,
+      clsLastReportedValue: null,
+      clsSawEntry: false,
+      clsSessionValue: 0,
+      clsSessionFirstTime: 0,
+      clsSessionLastTime: 0,
+      clsMaxValue: 0,
+      clsMaxStartTime: 0,
+      navigationType: 'navigate',
+    };
     const cleanups: Array<() => void> = [];
     const performanceObject = typeof performance === 'undefined' ? null : performance;
 
     if (performanceObject) {
-      this.collectNavigationTiming(performanceObject, context);
-      this.installObservers(context);
+      this.collectNavigationTiming(performanceObject, context, state);
+      installObservers(state, context);
     }
 
     if (typeof window !== 'undefined') {
-      try {
-        const removePageShow = context.addListener(window, 'pageshow', () => {
-          if (performanceObject) {
-            this.collectNavigationTiming(performanceObject, context);
-          }
-        });
-        cleanups.push(removePageShow);
-      } catch {
-        // 没有 pageshow 时无法补采 bfcache，首屏指标仍然可用。
+      const onPageShow: EventListener = (event) => {
+        if (isRecord(event) && event.persisted === true) resetVitalsForBfcache(state);
+        if (performanceObject) this.collectNavigationTiming(performanceObject, context, state);
+      };
+      const onPageHide: EventListener = () => finalizeVitals(state, context);
+      const onVisibilityChange: EventListener = () => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          finalizeVitals(state, context);
+        }
+      };
+      const onFirstInteraction: EventListener = (event) => {
+        // 脚本派发的合成事件不代表真实用户交互，不能提前冻结 LCP。
+        try {
+          if (event.isTrusted !== true) return;
+        } catch {
+          return;
+        }
+        drainObservers(state);
+        finalizeLcp(state, context);
+      };
+
+      for (const [target, type, listener, options] of [
+        [window, 'pageshow', onPageShow, undefined],
+        [window, 'pagehide', onPageHide, undefined],
+        [document, 'visibilitychange', onVisibilityChange, undefined],
+        [window, 'keydown', onFirstInteraction, true],
+        [window, 'click', onFirstInteraction, true],
+      ] as const) {
+        try {
+          cleanups.push(context.addListener(target, type, listener, options));
+        } catch {
+          // 生命周期能力缺失时仍保留可用的即时指标。
+        }
       }
     }
 
-    const cleanup = (): void => {
-      for (const observer of this.observers.splice(0)) {
+    let cleaned = false;
+    return (): void => {
+      if (cleaned) return;
+      cleaned = true;
+      // Tracker.close 会先执行插件 cleanup，再进行最后一次 flush；此处先 drain
+      // Observer 并提交最终 LCP/CLS，避免可见页主动关闭实例时丢失指标。
+      finalizeVitals(state, context);
+      for (const observer of state.observers.splice(0)) {
         try {
           observer.disconnect();
         } catch {
-          // 某个 Observer 清理失败时继续处理剩余实例。
+          // 继续释放其余资源。
         }
       }
       for (const remove of cleanups.splice(0)) {
         try {
           remove();
         } catch {
-          // 某个监听器清理失败时继续释放其他资源。
+          // 继续释放其余监听器。
         }
       }
-      this.seenEntryStartTimes.clear();
-      this.cleanup = null;
+      state.seen.clear();
+      state.drains.splice(0);
     };
-
-    this.cleanup = cleanup;
-    return cleanup;
-  }
-
-  /** 为每种支持的 entry type 建立独立 Observer，避免一个指标失败影响其他指标。 */
-  private installObservers(context: PluginContext): void {
-    if (typeof PerformanceObserver === 'undefined') {
-      return;
-    }
-
-    const supported = this.supportedEntryTypes();
-    for (const spec of METRIC_SPECS) {
-      if (supported && !supported.has(spec.entryType)) {
-        continue;
-      }
-
-      let observer: PerformanceObserver | null = null;
-      try {
-        observer = new PerformanceObserver((list) => {
-          try {
-            for (const entry of list.getEntries()) {
-              const value = spec.getValue(entry);
-              const startTime = finiteNumber(entry.startTime);
-              if (value === null || startTime === null || this.isSeen(spec.metric, startTime)) {
-                continue;
-              }
-
-              this.markSeen(spec.metric, startTime);
-              reportMetric(context, spec.metric, value, {
-                start_time: startTime,
-                duration: finiteNumber(entry.duration) ?? 0,
-              });
-            }
-          } catch {
-            // 单批 entry 结构异常时跳过该批，不影响其他指标的 Observer。
-          }
-        });
-        try {
-          // `type` 形式支持 buffered entry，旧版 Chrome/Safari 不支持时退回 entryTypes。
-          observer.observe({ type: spec.entryType, buffered: true });
-        } catch {
-          try {
-            observer.observe({ entryTypes: [spec.entryType] });
-          } catch {
-            // 两种 observe 形式都不支持时，及时断开这个未登记的 Observer。
-            try {
-              observer.disconnect();
-            } catch {
-              // 某些旧实现连 disconnect 也可能缺失。
-            }
-            continue;
-          }
-        }
-        this.observers.push(observer);
-      } catch {
-        // 当前指标不可用，继续尝试安装其他指标。
-      }
-    }
-  }
-
-  private supportedEntryTypes(): Set<string> | null {
-    try {
-      const types = PerformanceObserver.supportedEntryTypes;
-      return Array.isArray(types) ? new Set(types) : null;
-    } catch {
-      return null;
-    }
-  }
-
-  private isSeen(metric: string, startTime: number): boolean {
-    const entries = this.seenEntryStartTimes.get(metric);
-    return entries?.has(startTime) ?? false;
-  }
-
-  private markSeen(metric: string, startTime: number): void {
-    let entries = this.seenEntryStartTimes.get(metric);
-    if (!entries) {
-      entries = new Set<number>();
-      this.seenEntryStartTimes.set(metric, entries);
-    }
-    entries.add(startTime);
   }
 
   /**
-   * 读取导航计时，并将 DNS/TCP/SSL 转成毫秒字段；同一 startTime 只上报一次。
-   * 遍历浏览器返回的 entry 列表为 O(n)，去重查询平均为 O(1)。
+   * 读取 DNS/TCP/SSL 耗时，同一 startTime 只上报一次。遍历复杂度 O(n)，
+   * 去重查询平均 O(1)。
    */
-  private collectNavigationTiming(performanceObject: Performance, context: PluginContext): void {
+  private collectNavigationTiming(
+    performanceObject: Performance,
+    context: PluginContext,
+    state: VitalState,
+  ): void {
     let entries: PerformanceEntry[];
     try {
       entries = performanceObject.getEntriesByType('navigation');
     } catch {
       return;
     }
-    if (!Array.isArray(entries)) {
-      return;
-    }
+    if (!Array.isArray(entries)) return;
 
     for (const entry of entries) {
       try {
         const startTime = finiteNumber(entry.startTime);
-        if (startTime === null || this.isSeen('navigation', startTime)) {
+        if (startTime === null || isSeen(state, 'navigation', startTime) || !isRecord(entry)) {
           continue;
         }
-
-        if (!isRecord(entry)) {
-          continue;
-        }
-
         const dnsMs = nonNegativeDuration(entry.domainLookupEnd, entry.domainLookupStart);
-        const tcpMs = nonNegativeDuration(entry.connectEnd, entry.connectStart);
         const secureStart = finiteNumber(entry.secureConnectionStart);
+        // HTTPS 将 connectStart→secureConnectionStart 计为 TCP，后半段单独计为 TLS，
+        // 避免 tcp_ms 与 ssl_ms 重叠；HTTP/缓存连接仍回退到 connectEnd。
+        const tcpMs = nonNegativeDuration(
+          secureStart !== null && secureStart > 0 ? secureStart : entry.connectEnd,
+          entry.connectStart,
+        );
         const sslMs =
           secureStart !== null && secureStart !== 0
             ? nonNegativeDuration(entry.connectEnd, secureStart)
             : null;
+        if (dnsMs === null && tcpMs === null && sslMs === null) continue;
 
-        if (dnsMs === null && tcpMs === null && sslMs === null) {
-          continue;
-        }
-
-        this.markSeen('navigation', startTime);
+        markSeen(state, 'navigation', startTime);
         reportMetric(context, 'navigation_timing', 0, {
           dns_ms: dnsMs ?? 0,
           tcp_ms: tcpMs ?? 0,
@@ -316,7 +442,7 @@ export class PerformancePlugin implements TrackerPlugin {
           navigation_type: typeof entry.type === 'string' ? entry.type : 'unknown',
         });
       } catch {
-        // 旧 WebView 可能缺少某个字段，跳过这条 navigation entry。
+        // 旧浏览器缺少字段时跳过当前 entry。
       }
     }
   }

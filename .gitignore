@@ -10,8 +10,10 @@ coverage/
 .eslintcache
 .cache/
 .vite/
+.size-check-*/
 .env
 .env.*
 !.env.example
+.npmrc
 .DS_Store
 Thumbs.db

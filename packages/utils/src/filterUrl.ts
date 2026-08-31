@@ -1,11 +1,11 @@
-const SENSITIVE_QUERY_KEY = /password|token|secret/i;
+const SENSITIVE_QUERY_KEY = /password|token|secret|authorization|api[_-]?key/i;
 
 /**
  * 对 URL 查询参数中的敏感字段进行脱敏。
  *
- * 错误和行为事件可能携带当前地址，因此这里只替换高风险 query value，保留路径和
- * 普通参数用于问题定位。URL API 失败时保留 hash，并使用字符串级 fallback；时间
- * 复杂度：O(p)，p 为 query 参数数量。
+ * 错误和行为事件可能携带当前地址，因此会同时过滤普通 query、hash router query
+ * 以及 OAuth 常见的 fragment 参数。保留路由路径和普通参数用于定位；URL API 失败
+ * 时使用字符串级 fallback。时间复杂度 O(p)，p 为参数数量。
  */
 export function filterUrl(input: string): string {
   if (input.length === 0) {
@@ -19,6 +19,7 @@ export function filterUrl(input: string): string {
         parsed.searchParams.set(key, '[REDACTED]');
       }
     }
+    parsed.hash = filterHash(parsed.hash);
     return parsed.toString();
   } catch {
     return fallbackFilter(input);
@@ -26,25 +27,42 @@ export function filterUrl(input: string): string {
 }
 
 function fallbackFilter(input: string): string {
-  const separatorIndex = input.indexOf('?');
-  if (separatorIndex < 0) {
-    return input;
-  }
+  const hashIndex = input.indexOf('#');
+  const beforeHash = hashIndex >= 0 ? input.slice(0, hashIndex) : input;
+  const hash = hashIndex >= 0 ? input.slice(hashIndex) : '';
+  const separatorIndex = beforeHash.indexOf('?');
+  const filteredBase =
+    separatorIndex < 0
+      ? beforeHash
+      : `${beforeHash.slice(0, separatorIndex + 1)}${filterParameters(
+          beforeHash.slice(separatorIndex + 1),
+        )}`;
+  return `${filteredBase}${filterHash(hash)}`;
+}
 
-  const prefix = input.slice(0, separatorIndex + 1);
-  const queryAndHash = input.slice(separatorIndex + 1);
-  const hashIndex = queryAndHash.indexOf('#');
-  const query = hashIndex >= 0 ? queryAndHash.slice(0, hashIndex) : queryAndHash;
-  const hash = hashIndex >= 0 ? queryAndHash.slice(hashIndex) : '';
-  const filtered = query.split('&').map((part) => {
-    const equalIndex = part.indexOf('=');
-    if (equalIndex < 0) {
-      return part;
-    }
-    const key = part.slice(0, equalIndex);
-    return SENSITIVE_QUERY_KEY.test(decodeURIComponentSafe(key)) ? `${key}=%5BREDACTED%5D` : part;
-  });
-  return `${prefix}${filtered.join('&')}${hash}`;
+function filterParameters(value: string): string {
+  return value
+    .split('&')
+    .map((part) => {
+      const equalIndex = part.indexOf('=');
+      if (equalIndex < 0) {
+        return part;
+      }
+      const key = part.slice(0, equalIndex);
+      return SENSITIVE_QUERY_KEY.test(decodeURIComponentSafe(key)) ? `${key}=%5BREDACTED%5D` : part;
+    })
+    .join('&');
+}
+
+/** 过滤 `#/route?token=x` 和 `#access_token=x` 两类 fragment。 */
+function filterHash(hash: string): string {
+  if (!hash) return hash;
+  const separatorIndex = hash.indexOf('?');
+  if (separatorIndex >= 0) {
+    return `${hash.slice(0, separatorIndex + 1)}${filterParameters(hash.slice(separatorIndex + 1))}`;
+  }
+  const fragment = hash.slice(1);
+  return fragment.includes('=') ? `#${filterParameters(fragment)}` : hash;
 }
 
 function decodeURIComponentSafe(value: string): string {

@@ -4,11 +4,17 @@
  * 只复制 core 的最小接口，保留零运行时依赖；URL 过滤规则在本文件内就地实现。
  */
 /** 传给 Tracker.report 的最小事件结构。 */
+export type JsonPrimitive = string | number | boolean | null;
+export type JsonValue = JsonPrimitive | JsonObject | readonly JsonValue[];
+export interface JsonObject {
+  [key: string]: JsonValue;
+}
+
 export interface EventInput {
   readonly event_type: string;
-  readonly payload?: Record<string, unknown>;
-  readonly tags?: Record<string, unknown>;
-  readonly extra?: Record<string, unknown>;
+  readonly payload?: JsonObject;
+  readonly tags?: JsonObject;
+  readonly extra?: JsonObject;
 }
 
 /** 与 core 错误形状兼容的插件错误。 */
@@ -43,6 +49,8 @@ export interface TrackerPlugin {
 type HistoryMethodName = 'pushState' | 'replaceState';
 type HistoryMethod = (...args: never[]) => unknown;
 const HISTORY_NEXT = Symbol.for('jasw.tracker.history.next');
+const SENSITIVE_KEY = /password|token|secret|authorization|api[_-]?key/i;
+const URL_PARAMETER = /([?&#])([^?&#=\s]+)=([^&#\s]+)/gi;
 
 interface HistoryWrapper extends HistoryMethod {
   [HISTORY_NEXT]?: HistoryMethod;
@@ -54,32 +62,47 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /**
  * 对当前页面地址做最小脱敏。PV 包保持零运行时依赖，因此这里保留一份小实现；
- * 具体规则与 core/utils 一致，只替换 password、token、secret 参数的值。
+ * 具体规则与 core/utils 一致，替换键名中包含敏感关键词的参数值。
  */
 function filterUrl(value: string): string {
-  if (!value) {
-    return value;
-  }
-
   try {
-    const base =
-      typeof window !== 'undefined' && window.location ? window.location.href : 'http://localhost/';
-    const parsed = new URL(value, base);
+    const parsed = new URL(value, window.location.href);
     for (const [key] of parsed.searchParams) {
-      if (/password|token|secret/i.test(key)) {
+      if (SENSITIVE_KEY.test(key)) {
         parsed.searchParams.set(key, '[REDACTED]');
       }
     }
+    const queryIndex = parsed.hash.indexOf('?');
+    const hashQuery = queryIndex >= 0 ? parsed.hash.slice(queryIndex + 1) : parsed.hash.slice(1);
+    if (hashQuery.includes('=')) {
+      const params = new URLSearchParams(hashQuery);
+      for (const [key] of params) {
+        if (SENSITIVE_KEY.test(key)) params.set(key, '[REDACTED]');
+      }
+      parsed.hash =
+        queryIndex >= 0
+          ? `${parsed.hash.slice(0, queryIndex + 1)}${params.toString()}`
+          : `#${params.toString()}`;
+    }
     return parsed.href;
   } catch {
-    return value;
+    return redactUrlText(value);
   }
 }
 
+function redactUrlText(value: string): string {
+  return value.replace(URL_PARAMETER, (parameter, prefix: string, encodedKey: string) => {
+    let key = encodedKey;
+    try {
+      key = decodeURIComponent(encodedKey);
+    } catch {
+      // 非法转义仍按原始键检查。
+    }
+    return SENSITIVE_KEY.test(key) ? `${prefix}${encodedKey}=%5BREDACTED%5D` : parameter;
+  });
+}
+
 function currentUrl(): string {
-  if (typeof window === 'undefined') {
-    return '';
-  }
   try {
     return filterUrl(window.location.href);
   } catch {
@@ -91,7 +114,8 @@ function safeReferrer(): string {
   if (typeof document === 'undefined') {
     return '';
   }
-  return filterUrl(document.referrer);
+  const referrer = document.referrer;
+  return referrer.length > 0 ? filterUrl(referrer) : '';
 }
 
 /**
@@ -122,27 +146,28 @@ function reportSafely(context: PluginContext, url: string, navigationType: strin
 export class PVPlugin implements TrackerPlugin {
   public readonly name = 'pv';
 
-  private cleanup: (() => void) | null = null;
-
-  private lastUrl = '';
-
   /** 安装首次 PV、路由事件和 bfcache 恢复监听；同一实例重复 apply 时复用 cleanup。 */
   public apply(context: PluginContext): void | (() => void) {
-    if (this.cleanup) {
-      return this.cleanup;
-    }
-
     if (typeof window === 'undefined') {
-      const noop = (): void => undefined;
-      this.cleanup = noop;
-      return noop;
+      return (): void => undefined;
     }
 
-    this.record(context, 'initial');
     const cleanups: Array<() => void> = [];
+    let lastUrl = '';
+    let active = true;
+
+    const record = (navigationType: string, force = false): void => {
+      if (!active) return;
+      const url = currentUrl();
+      if (!force && url === lastUrl) return;
+      lastUrl = url;
+      reportSafely(context, url, navigationType);
+    };
+
+    record('initial');
 
     const onRoute = (navigationType: string): void => {
-      this.record(context, navigationType);
+      record(navigationType);
     };
 
     const restoreHistory = this.patchHistory(onRoute);
@@ -153,12 +178,9 @@ export class PVPlugin implements TrackerPlugin {
     const onPopState: EventListener = () => onRoute('pop_state');
     const onHashChange: EventListener = () => onRoute('hash_change');
     const onPageShow: EventListener = (event) => {
-      try {
-        if (isRecord(event) && event.persisted === true) {
-          onRoute('bfcache_restore');
-        }
-      } catch {
-        // 事件对象不完整时跳过这次 bfcache 记录。
+      if (isRecord(event) && event.persisted === true) {
+        // bfcache 恢复代表一次新的可见访问，即使 URL 未变化也记录一条 PV。
+        record('bfcache_restore', true);
       }
     };
 
@@ -170,7 +192,11 @@ export class PVPlugin implements TrackerPlugin {
       // 首个 PV 已经记录；宿主不支持路由事件时保留这一部分能力。
     }
 
-    const cleanup = (): void => {
+    let cleaned = false;
+    return (): void => {
+      if (cleaned) return;
+      cleaned = true;
+      active = false;
       for (const remove of cleanups.splice(0)) {
         try {
           remove();
@@ -178,21 +204,8 @@ export class PVPlugin implements TrackerPlugin {
           // 某个监听器清理失败时继续处理剩余监听器。
         }
       }
-      this.lastUrl = '';
-      this.cleanup = null;
+      lastUrl = '';
     };
-    this.cleanup = cleanup;
-    return cleanup;
-  }
-
-  /** 仅在脱敏后的 URL 变化时记录，避免 pushState 与 hashchange 产生重复 PV。 */
-  private record(context: PluginContext, navigationType: string): void {
-    const url = currentUrl();
-    if (url === this.lastUrl) {
-      return;
-    }
-    this.lastUrl = url;
-    reportSafely(context, url, navigationType);
   }
 
   /**
@@ -206,6 +219,7 @@ export class PVPlugin implements TrackerPlugin {
 
     const originals: Partial<Record<HistoryMethodName, HistoryMethod>> = {};
     const wrappers: Partial<Record<HistoryMethodName, HistoryWrapper>> = {};
+    let active = true;
 
     for (const methodName of ['pushState', 'replaceState'] as const) {
       let original: HistoryMethod;
@@ -223,7 +237,7 @@ export class PVPlugin implements TrackerPlugin {
       const wrapped = ((...args: never[]): void => {
         const next = wrapped[HISTORY_NEXT] ?? original;
         next.apply(history, args);
-        onRoute(navigationType);
+        if (active) onRoute(navigationType);
       }) as HistoryWrapper;
       wrapped[HISTORY_NEXT] = original;
       try {
@@ -235,6 +249,7 @@ export class PVPlugin implements TrackerPlugin {
     }
 
     return (): void => {
+      active = false;
       for (const methodName of ['pushState', 'replaceState'] as const) {
         const original = originals[methodName];
         const wrapped = wrappers[methodName];

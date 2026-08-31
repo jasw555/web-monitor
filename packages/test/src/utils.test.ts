@@ -22,6 +22,34 @@ describe('utils', () => {
     expect(base.list).toEqual([1]);
   });
 
+  it('deepMerge 忽略原型污染键、保留特殊对象并拒绝循环引用', () => {
+    const source = Object.create(null) as Record<string, unknown>;
+    Object.defineProperty(source, '__proto__', { enumerable: true, value: { polluted: true } });
+    Object.defineProperty(source, 'constructor', {
+      enumerable: true,
+      value: { unsafe: true },
+    });
+    Object.defineProperty(source, 'prototype', {
+      enumerable: true,
+      value: { unsafe: true },
+    });
+    source.dictionary = Object.assign(Object.create(null) as Record<string, unknown>, { value: 1 });
+    source.createdAt = new Date('2025-01-01T00:00:00.000Z');
+
+    const merged = deepMerge({}, source);
+    expect(merged).toMatchObject({ dictionary: { value: 1 }, createdAt: source.createdAt });
+    expect(Object.hasOwn(merged, 'constructor')).toBe(false);
+    expect(Object.hasOwn(merged, 'prototype')).toBe(false);
+    expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
+
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(() => deepMerge({}, circular)).toThrow(/循环引用/);
+    const recursiveSource: Record<string, unknown> = { nested: {} };
+    recursiveSource.nested = recursiveSource;
+    expect(() => deepMerge({ nested: {} }, recursiveSource)).toThrow(/循环引用/);
+  });
+
   it('filterUrl 脱敏敏感参数并保留普通参数', () => {
     const value = filterUrl('https://example.test/path?token=abc&env=prod#section');
     expect(value).toContain('token=%5BREDACTED%5D');
@@ -34,6 +62,15 @@ describe('utils', () => {
     expect(value).toContain('%E0%A4%A=secret');
     expect(value).toContain('token=%5BREDACTED%5D');
     expect(value).toContain('#section');
+  });
+
+  it('filterUrl 同时脱敏 hash router 与 OAuth fragment 参数', () => {
+    const router = filterUrl('https://example.test/#/callback?access_token=secret&state=ok');
+    expect(router).toContain('access_token=%5BREDACTED%5D');
+    expect(router).toContain('state=ok');
+    const oauth = filterUrl('https://example.test/#id_token=secret&expires_in=3600');
+    expect(oauth).toContain('id_token=%5BREDACTED%5D');
+    expect(oauth).toContain('expires_in=3600');
   });
 
   it('生成指定长度 ID 与 UUID', () => {
@@ -149,5 +186,46 @@ describe('utils', () => {
     vi.stubGlobal('localStorage', broken);
     expect(getStorage('local')).toBeDefined();
     vi.unstubAllGlobals();
+  });
+
+  it('工具包存储探针不会覆盖同名业务值', () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(456);
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.25);
+    const probeKey = '__jasw_tracker_probe_456_9__';
+    const values = new Map([[probeKey, 'keep-me']]);
+    const storage = {
+      getItem: (key: string): string | null => values.get(key) ?? null,
+      setItem: (key: string, value: string): void => {
+        values.set(key, value);
+      },
+      removeItem: (key: string): void => {
+        values.delete(key);
+      },
+    };
+    vi.stubGlobal('localStorage', storage);
+
+    expect(getStorage('local')).toBe(storage);
+    expect(storage.getItem(probeKey)).toBe('keep-me');
+
+    now.mockRestore();
+    random.mockRestore();
+    vi.unstubAllGlobals();
+  });
+
+  it('throttle 在等待窗口已过时取消旧 trailing timer 并立即执行最新参数', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000);
+    const callback = vi.fn<(value: number) => void>();
+    const throttled = throttle(callback, 100);
+    throttled(1);
+    vi.setSystemTime(1_010);
+    throttled(2);
+    vi.setSystemTime(1_200);
+    throttled(3);
+
+    expect(callback.mock.calls).toEqual([[1], [3]]);
+    vi.runAllTimers();
+    expect(callback).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
   });
 });

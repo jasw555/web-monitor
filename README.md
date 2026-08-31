@@ -8,20 +8,20 @@
 
 - TypeScript `strict` 类型与 `Result<T, E>` 错误模型；
 - 单一 npm 包，支持 `@jasw/web-monitor/error` 等子路径按需引入；
-- ESM + CJS 双格式与 `.d.ts` 声明；
-- `navigator.sendBeacon` 优先、`fetch keepalive` 降级；
+- ESM + CJS 双格式，并分别提供 NodeNext 可解析的 `.d.mts` / `.d.cts` 声明；
+- 普通刷新使用可确认 HTTP 状态、可取消的 `fetch`，页面隐藏时优先 `navigator.sendBeacon`；
 - `AbortController` 取消、5 秒默认超时、flush 并发锁；
 - `requestIdleCallback` 空闲聚合，每批最多 10 条；
 - 页面进入 hidden 时立即刷新队列；
-- 可选 localStorage 离线队列；
-- 默认脱敏 URL 中的 `password`、`token`、`secret` 参数；
+- 可选 localStorage 离线队列，按标签页隔离并设置容量与过期边界；
+- 默认脱敏 URL query、hash 路由和错误堆栈中的常见凭证参数；
 - 内置 Error、Performance、Action、PV 四个插件，均可独立 Tree Shaking。
 
 ## 设计取舍
 
 这个项目更看重“接入后不打扰业务”。核心包只负责事件信封、队列和传输，具体采集能力放在插件中，
-这样可以按应用实际需要选择功能；网络发送优先走 Beacon，页面离开时尽量把数据交给浏览器，
-平时则利用空闲时间批量发送。SDK 不试图替代后端的告警、查询和数据保留系统，`reportUrl` 指向你的
+这样可以按应用实际需要选择功能；平时利用空闲时间通过 fetch 批量发送，以便确认 HTTP 结果并支持取消，
+页面离开时则优先把数据交给 Beacon。SDK 不试图替代后端的告警、查询和数据保留系统，`reportUrl` 指向你的
 采集接口，服务端仍需要自行完成鉴权、限流和数据治理。
 
 代码里的注释也遵循同一取舍：公共 API、浏览器兼容处理和容易被误改的状态转换会解释“为什么”，
@@ -66,6 +66,21 @@ tracker.report({
 ```
 
 `Tracker` 同时提供命名导出和 `createTracker()` 工厂。插件必须显式 `use`，不会在 `init` 时自动启用，因此可以按需控制采集权限与最终体积。
+
+CommonJS 项目使用 `require` 时，默认导出位于 `.default`，命名导出保持不变：
+
+```js
+const { default: Tracker } = require('@jasw/web-monitor');
+const { ErrorPlugin } = require('@jasw/web-monitor/error');
+
+const tracker = new Tracker();
+tracker.use(new ErrorPlugin());
+tracker.init({
+  appId: 'demo-app',
+  reportUrl: 'https://collector.example.com/events',
+  sampleRate: 1,
+});
+```
 
 ## 应用层初始化（推荐）
 
@@ -324,7 +339,7 @@ function startCheckout(): void {
 - SPA 中，路由切换不会重新创建 `window`，因此应用入口初始化一次即可；`PVPlugin` 和 `ActionPlugin` 会自动监听 History API，不需要每个路由组件重复注册。
 - MPA 每次完整页面刷新都会创建新的 JavaScript 上下文，需要在每个页面共用的入口 bundle 中执行一次 `startMonitoring()`，仍然不需要在各个业务页面组件中写初始化代码。
 - SSR 或 Nuxt/Next 等框架应在 client-only 入口初始化，避免在服务端渲染阶段注册浏览器监听器。
-- 微前端建议由宿主应用创建一个 Tracker，再通过依赖注入或模块共享传给子应用；只有确实需要不同 `appId` 或不同上报端点时，才创建多个实例。若确实创建多个实例，请为每个实例分别 `new` 一套插件，不要复用同一个插件对象。
+- 微前端建议由宿主应用创建一个 Tracker，再通过依赖注入或模块共享传给子应用；只有确实需要不同 `appId` 或不同上报端点时，才创建多个实例。内置插件的每次 `apply` 都维护独立清理状态，同一个插件对象可以注册到不同 Tracker；不过分别创建插件实例通常更便于表达各子应用的配置边界。
 
 “全局”指当前 `window/document` 范围，不包括其他 Tab、跨域 iframe、Worker 或 Service Worker。后几类运行环境需要分别注入 SDK，或通过消息机制把错误转发到宿主应用。
 
@@ -340,7 +355,7 @@ function startCheckout(): void {
 | 注册 `PVPlugin`            | 记录首次 PV、SPA 路由变化和 bfcache 恢复（相同 URL 去重）      |
 | 不注册某插件               | 该插件不安装任何监听器，也不会产生对应事件                     |
 
-这里的“全局”是当前 JavaScript 上下文中的 `window`、`document` 和 `history`。同一页面建议只有一个 Tracker；多个实例会各自注册监听器，可能造成重复事件。多个实例之间不要共享同一个插件对象，插件内部会保存自己的监听器清理状态。不同 Tab、iframe、Worker 都有独立上下文，需要单独初始化或由宿主转发事件。
+这里的“全局”是当前 JavaScript 上下文中的 `window`、`document` 和 `history`。同一页面建议只有一个 Tracker；多个实例会各自注册监听器，可能造成重复事件。内置插件对象可以安全复用，但不会合并不同 Tracker 产生的事件。不同 Tab、iframe、Worker 都有独立上下文，需要单独初始化或由宿主转发事件。
 
 #### 采样率
 
@@ -351,7 +366,7 @@ function startCheckout(): void {
 - `0.1`：约 10% 的页面实例启用已注册插件。它是页面/实例级采样，不是每条事件独立随机；
 - 初始化后不能动态修改采样率，如需切换策略请创建新的 Tracker 实例。
 
-如果开启 `persistQueue`，启动时会尝试恢复同一 `appId` 的离线队列；`sampleRate` 只控制当前实例产生的新事件，已经持久化的离线事件仍会尝试发送。要在隐私策略变更后硬性停发并删除历史缓存，请在关闭前调用 `tracker.clear(false)`（或用同一 `appId` 的新实例清理）。
+如果开启 `persistQueue`，启动时会尝试恢复同一 `appId` 的离线队列；`sampleRate` 只控制当前实例产生的新事件，已经持久化的离线事件仍会尝试发送。要在隐私策略变更后硬性停发并删除当前标签页的历史缓存，请在关闭前调用 `tracker.clear(false)`（或在当前标签页用同一 `appId` 的新实例清理）。
 
 #### 事件级过滤与自定义颗粒度
 
@@ -411,11 +426,14 @@ flowchart LR
   A[数据采集] --> B[事件校验与会话采样]
   B --> C[队列聚合]
   C --> D[空闲上报 requestIdleCallback 调度]
-  D --> E[最多 10 条批量上报]
+  D --> E[最多 10 条且请求体约 60 KiB]
+  E --> I[普通刷新: fetch keepalive + AbortSignal]
+  I -->|fetch API 不可用| K[Beacon fallback]
+  I -->|网络或 HTTP 失败| J[保留事件并指数退避重试]
   F[visibilitychange hidden] --> G[立即刷新全部队列]
-  G --> E
-  E --> H[navigator.sendBeacon]
-  H -->|返回 false 或不可用| I[fetch keepalive + AbortSignal]
+  G --> H[hidden 刷新: navigator.sendBeacon text/plain]
+  H -->|返回 false 或不可用| L[fetch keepalive + AbortSignal]
+  L -->|网络或 HTTP 失败| J
 ```
 
 主链路可概括为：数据采集 -> 队列聚合 -> 空闲上报；页面进入 hidden 时绕过等待立即 flush。
@@ -467,17 +485,21 @@ const flushResult = await tracker.flush(5000, abortController.signal);
 
 tracker.clear(); // 清空内存与持久化队列
 tracker.clear(true); // 只清空内存，保留离线缓存
-await tracker.close(); // 先尝试最后刷新，再解除监听器，幂等
+await tracker.close(); // 插件提交最终指标并解除监听后，再做最后一次刷新；幂等
 tracker.destroy(); // 立即解除监听器的同步清理方法
 ```
 
 `report` 只负责校验、组装并入队，不代表服务器已经收到事件。队列在 `requestIdleCallback`（不支持时为 `setTimeout`）的空闲时机发送，每批最多 10 条；调用 `flush` 才会主动处理当前队列。
 
-内存队列最多保留 1000 条事件；达到上限时 `report` 会返回 `QUEUE_FULL`，不会覆盖已经入队的数据。开启 `persistQueue` 后，离线缓存也会按同一上限恢复。
+内存队列最多保留 1000 条事件；达到上限时 `report` 会返回 `QUEUE_FULL`，不会覆盖已经入队的数据。单事件序列化后最多 48 KiB，每个网络请求最多 10 条且请求体控制在约 60 KiB，避免超过 Beacon/keepalive 的常见 64 KiB 限制。不是 JSON-safe 的数据和超限事件会在 `report` 边界被拒绝，不会成为永久阻塞后续事件的“毒事件”。
 
-`flush` 永远 resolve，不会因为网络、超时或取消 reject。重复调用时会复用同一个进行中的 Promise。超时默认 5000ms，hidden 页面自动使用 3000ms；`sent` 只统计已经得到成功响应（或 Beacon 接受）的事件数。失败事件会留在队列中，下一次 `flush` 可重试。
+`flush` 永远 resolve，不会因为网络、超时或取消 reject。普通并发调用会复用同一个进行中的 Promise。超时默认 5000ms，hidden 页面自动使用 3000ms；超时会终止当前请求、释放并发锁，并让迟到的旧请求结果失效。`close` 不受调用方先前传入的短超时或 `AbortSignal` 牵连：它会取消旧 operation，并用自己的超时启动独立的最终刷新。请求可能已经到达服务端，因此仍须按 `event_id` 幂等去重。`sent` 只统计已经得到 `2xx` 响应（或 Beacon 接受）的事件数。网络失败会保留事件，并按 1、2、4、8、16 秒最多自动重试 5 轮；浏览器恢复 `online` 时会重置退避并立即尝试刷新。
 
-`clear(false)`（默认）清空内存队列并删除 localStorage 离线缓存；`clear(true)` 只清空当前内存队列，并保留已持久化的离线事件。两者都会取消当前上报请求。`close` 会阻止新的 `report`、执行一次最后刷新并移除插件和 visibilitychange 监听器；`destroy` 是不等待网络的立即清理方法，适合测试卸载或页面已经确定不再上报的场景。启用 `persistQueue` 时，关闭/销毁不会自动删除尚未成功发送的离线缓存，需要彻底清除时显式调用 `clear(false)`。
+启用 `persistQueue` 后，每个 Tracker 实例使用独立 owner 存储项和短租约，避免同页多实例、复制标签页或多个标签页用各自的内存快照相互覆盖。实例异常退出后，其他实例会在租约过期后恢复遗留队列，并写入包含 `event_id` 的接管标记（tombstone）；来源 owner 恢复后先核销这些 ID，不能再次发送已经接管的事件。来源快照会保留到原 owner 确认，死亡 owner 的小型标记在 7 天后安全清理。目标队列只有能完整持久化时才接管，空间不足会等待后续批次释放容量，不会为了新事件覆盖 `clear(true)` 明确保留的旧缓存。持久化快照最多 2 MiB，结构非法的数据会被安全丢弃，SDK 也能读取首版数组格式并迁移。
+
+localStorage 不提供跨标签页事务或原子 CAS：两个页面在极窄的竞争窗口内仍可能同时接管同一份过期队列。因此采集服务必须把 `event_id` 作为幂等键去重；如果业务要求更强的离线可靠性和严格一次投递，建议改用 IndexedDB 或 Service Worker 协调。
+
+`clear(false)`（默认）清空内存队列并删除当前实例的 localStorage 离线缓存；`clear(true)` 只清空当前内存队列，并保留已持久化的离线事件。它不会主动删除其他仍在运行实例的独立缓存。两者都会取消当前上报请求。`close` 会先执行插件 cleanup，让 PerformancePlugin 等提交最终指标并解除监听器；随后阻止新的 `report`，执行最后一次刷新并释放引用。`destroy` 调用同一关闭流程但不等待网络结果，适合测试卸载或页面已经确定不再等待上报的场景。启用 `persistQueue` 时，关闭/销毁不会自动删除尚未成功发送的离线缓存，需要彻底清除当前实例缓存时显式调用 `clear(false)`。
 
 ### Result
 
@@ -507,7 +529,7 @@ type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };
       "browser": "Chrome",
       "screen_resolution": "1920x1080",
       "viewport": "1280x720",
-      "sdk_version": "0.1.0",
+      "sdk_version": "0.1.1",
       "tags": { "env": "prod" },
       "extra": {},
       "payload": { "cart_size": 3 }
@@ -530,7 +552,7 @@ tracker.init({
 });
 ```
 
-该地址需要提供一个接收批量事件的 `POST` 接口：
+该地址需要提供一个接收批量事件的 `POST` 接口。普通 fetch 请求使用 `application/json`；hidden 阶段的 Beacon 使用 CORS safelist 内的 `text/plain;charset=UTF-8`，但正文仍是同一段 JSON，因此后端应对这两种 Content-Type 使用相同的 JSON 解析和校验逻辑：
 
 ```http
 POST /v1/track/events HTTP/1.1
@@ -547,7 +569,7 @@ Content-Type: application/json
       "device_id": "device-id",
       "session_id": "session-id",
       "page_url": "https://example.com/checkout",
-      "sdk_version": "0.1.0",
+      "sdk_version": "0.1.1",
       "tags": {},
       "extra": {},
       "payload": { "message": "请求失败" }
@@ -558,10 +580,11 @@ Content-Type: application/json
 
 服务端成功接收并完成基本校验后建议返回 `204 No Content`（任意 `2xx` 都会被 SDK 视为成功）。非 `2xx`、网络错误、超时或取消都会得到 `success: false`，未成功的事件会保留在队列中等待重试。服务端至少应校验 `app_id`、`event_id`、`event_type` 和 `timestamp`，并按 `event_id` 做幂等去重，避免重试导致重复入库。
 
-浏览器端传输有两个重要语义：
+浏览器端传输有三个重要语义：
 
-- 如果 `navigator.sendBeacon` 可用且返回 `true`，表示浏览器已接受该 Beacon；这不是服务端已经落库的确认，SDK 会按成功处理并移除该批事件；
-- Beacon 不可用或返回 `false` 时，SDK 使用 `fetch` 的 `POST + keepalive + AbortSignal`。跨域 `reportUrl` 必须允许当前站点的 CORS（至少允许 `POST` 和 `Content-Type`），否则浏览器会将其视为网络失败；同时检查 CSP 的 `connect-src` 是否包含上报域名。
+- 普通 idle/manual flush 优先使用 `fetch` 的 `POST + keepalive + AbortSignal`，只有环境完全没有 fetch API 时才尝试 Beacon；fetch 已经发起后的 HTTP/网络失败不会再发送同一批 Beacon，避免一批数据被发送两次；
+- hidden 阶段优先 Beacon；如果 `navigator.sendBeacon` 返回 `true`，只表示浏览器接受了传输任务，不代表服务端已经落库，SDK 会按成功处理并移除该批事件；Beacon 返回 `false` 或不可用时再尝试 fetch；
+- 跨域 `reportUrl` 必须允许当前站点的 CORS，并允许 fetch 的 `POST` 与 `Content-Type: application/json`；Beacon 使用 `text/plain` 以减少页面离开时依赖预检的风险。同时检查 CSP 的 `connect-src` 是否包含上报域名。
 
 建议把 `reportUrl` 放在构建环境变量中（例如 Vite 的 `VITE_TRACKER_REPORT_URL`），不要把带有服务端密钥的地址或鉴权 token 写进前端。鉴权、限流、压缩、字段校验和敏感数据二次过滤应在采集服务端完成。
 
@@ -572,15 +595,15 @@ Content-Type: application/json
 启用 `ErrorPlugin` 后，错误处理流程如下：
 
 ```text
-window.onerror / unhandledrejection
+window.onerror / capture error / unhandledrejection
   -> ErrorPlugin 规范化 message、name、stack、source、行列号或 reason
   -> Tracker.report（采样、beforeReport、URL 脱敏、信封组装）
   -> 内存队列 / 可选 localStorage
   -> requestIdleCallback 空闲批量（每批最多 10 条）
-  -> sendBeacon；失败时 fetch keepalive
+  -> 普通空闲阶段 fetch；hidden 阶段 sendBeacon 优先
 ```
 
-插件会保留并调用安装前的 `window.onerror`，关闭 Tracker 时恢复原处理器；监听 `unhandledrejection` 时不会阻止浏览器默认行为。SDK 只自动捕获“未处理”的浏览器错误，已经被业务 `try/catch`、React Error Boundary 或 Vue `errorHandler` 捕获的异常，需要显式记录：
+插件会保留并调用安装前的 `window.onerror`，并通过捕获阶段的 `error` 监听器采集脚本、图片和样式等资源加载失败；关闭 Tracker 时会解除自身订阅。监听 `unhandledrejection` 时不会阻止浏览器默认行为。SDK 只自动捕获“未处理”的浏览器错误，已经被业务 `try/catch`、React Error Boundary 或 Vue `errorHandler` 捕获的异常，需要显式记录：
 
 ```ts
 try {
@@ -606,29 +629,30 @@ try {
 
 ## 上下文与隐私
 
-- `device_id` 从 `localStorage['_tracker_device_id']` 读取，不存在时使用内置 Web Crypto 随机算法生成 12 位 ID；
+- `device_id` 从 `localStorage['_tracker_device_id']` 读取，不存在时优先使用 Web Crypto 生成 12 位 ID；旧环境中使用内置兼容随机实现；
 - `session_id` 保存在 sessionStorage，超过 30 分钟无事件后轮换；
 - 初始化时自动解析轻量 UA，采集 OS、浏览器、屏幕分辨率和 viewport；
-- `page_url` 的 query 参数中，`password`、`token`、`secret` 默认替换为 `[REDACTED]`；
-- ActionPlugin 不读取输入框值，不上传完整用户文本；
+- `page_url` 的 query、SPA hash query 及错误堆栈 URL 中，`password`、`token`、`secret`、`access_token`、`id_token`、`authorization`、`api_key` 等参数默认替换为 `[REDACTED]`；
+- ActionPlugin 不读取输入框值、用户文本或 DOM `id/class`；后两者可能由邮箱、手机号等业务数据动态生成，所以默认不进入上报；
+- 可在不应采集的元素或祖先上添加 `data-monitor-ignore`；需要稳定业务标识时显式设置 `data-monitor-id`，值只接受以字母开头、最长 64 位的字母/数字/`:`/`_`/`-`，且业务侧仍应确保它不含个人信息；
 - 存储不可用、Performance API 缺失或 requestIdleCallback 缺失时，SDK 使用安全降级，不阻断页面。
 
 ## 内置插件
 
-| 子路径                          | 能力                                                 |
-| ------------------------------- | ---------------------------------------------------- |
-| `@jasw/web-monitor/error`       | `window.onerror`、`unhandledrejection`               |
-| `@jasw/web-monitor/performance` | FCP、LCP、CLS、FID、Navigation Timing DNS/TCP/SSL    |
-| `@jasw/web-monitor/action`      | click、pushState、replaceState、popstate、hashchange |
-| `@jasw/web-monitor/pv`          | 首次 PV、SPA 路由 PV、bfcache 恢复去重               |
+| 子路径                          | 能力                                                    |
+| ------------------------------- | ------------------------------------------------------- |
+| `@jasw/web-monitor/error`       | 脚本/资源 error、`window.onerror`、`unhandledrejection` |
+| `@jasw/web-monitor/performance` | FCP、LCP、CLS、FID、Navigation Timing DNS/TCP/SSL       |
+| `@jasw/web-monitor/action`      | click、pushState、replaceState、popstate、hashchange    |
+| `@jasw/web-monitor/pv`          | 首次 PV、SPA 路由 PV、bfcache 恢复去重                  |
 
-PerformancePlugin 使用 `Set<startTime>` 去重 bfcache 恢复时重复出现的 PerformanceEntry；不支持的指标会被单独跳过。
+PerformancePlugin 使用有界 `Set<startTime>` 去重 bfcache 恢复时重复出现的 PerformanceEntry；LCP 只在指标最终确定时提交最近候选值，CLS 按标准 session window 聚合，而不是把每次 layout shift 误当成完整 CLS。不支持的指标会被单独跳过。
 
 ### 插件生命周期与事件字段
 
-`use(plugin)` 可以在 `init` 之前或之后调用。插件的 `apply(context)` 成功后可以返回一个 cleanup 函数；`close`/`destroy` 会统一执行这些 cleanup，重复 `use` 同名插件会返回 `DUPLICATE_PLUGIN`。插件内部不应直接调用传输层，而应使用 `context.report` 和 `context.addListener`，这样才能共享采样、过滤、队列和生命周期管理。
+`use(plugin)` 可以在 `init` 之前或之后调用。插件的 `apply(context)` 成功后可以返回一个 cleanup 函数；`close`/`destroy` 会统一执行这些 cleanup，重复 `use` 同名插件会返回 `DUPLICATE_PLUGIN`。一次根插件安装（包括 apply 内嵌套注册的插件）是同步事务：完成前暂停队列发送；任一插件抛错或重入 `close` 时，本轮监听器和事件都会回滚，不会把未提交事件先发到后端。插件内部不应直接调用传输层，而应使用 `context.report` 和 `context.addListener`，这样才能共享采样、过滤、队列和生命周期管理。
 
-如果页面确实需要多个 Tracker（例如不同租户或微前端隔离），请为每个 Tracker 创建独立的插件实例；不要把同一个 `ErrorPlugin`、`PerformancePlugin`、`ActionPlugin` 或 `PVPlugin` 对象跨实例复用。
+如果页面确实需要多个 Tracker（例如不同租户或微前端隔离），同一个内置插件对象也可以跨实例使用：每次 `apply` 的监听器、观察器和 cleanup 都相互独立，ErrorPlugin 的全局捕获则由共享 dispatcher 分发。分别创建插件实例通常更容易阅读，但不再是正确性的要求。
 
 内置事件的 `payload` 主要字段如下：
 
@@ -636,10 +660,10 @@ PerformancePlugin 使用 `Set<startTime>` 去重 bfcache 恢复时重复出现�
 | ----------------- | ------------- | ----------------------------------------------------------------------------------------------------------------- |
 | ErrorPlugin       | `error`       | `name`、`message`、`stack`、`source`、`line_number`、`column_number`、`reason`                                    |
 | PerformancePlugin | `performance` | `metric`（`fcp`/`lcp`/`cls`/`fid`）、`value`、`start_time`、`duration`；导航事件另有 `dns_ms`、`tcp_ms`、`ssl_ms` |
-| ActionPlugin      | `action`      | `action_type`、`navigation_type`、`route_url`、安全的 `target_tag`/`target_id`/`target_class` 摘要                |
+| ActionPlugin      | `action`      | `action_type`、`navigation_type`、`route_url`、`target_tag`，以及显式配置的 `target_monitor_id`                   |
 | PVPlugin          | `pv`          | `page_url`、`referrer`、`navigation_type`                                                                         |
 
-所有 URL 字段都会经过查询参数脱敏。若浏览器不支持某个 API，插件只跳过对应采集项，不会让应用启动失败。
+所有 URL 字段都会经过 query/hash 参数脱敏，错误堆栈中的 URL 也会执行同一规则。若浏览器不支持某个 API，插件只跳过对应采集项，不会让应用启动失败。
 
 自定义插件示例：
 
@@ -669,73 +693,6 @@ export const OnlinePlugin: TrackerPlugin = {
 
 tracker.use(OnlinePlugin);
 ```
-
-## 浏览器与体积
-
-目标浏览器为 Chrome 80+、Safari 14+。SDK 不注入 polyfill：
-
-- 没有 `requestIdleCallback` 时使用 `setTimeout`；
-- 没有 `sendBeacon` 或 Beacon 返回 `false` 时使用 fetch；
-- 没有 `PerformanceObserver` 时跳过性能指标；
-- 没有可用存储时退回内存上下文和队列。
-
-`pnpm size` 会逐个检查可发布的 ESM 入口，单个入口默认不能超过 15KB gzip。各子路径是互斥的，
-所以脚本把所有入口的合计值仅作为参考，不把它当作单个用户的实际加载体积；使用子路径导入仍可以进一步缩小应用最终 bundle。
-
-## 本地开发
-
-```bash
-pnpm install
-pnpm typecheck
-pnpm lint
-pnpm test:coverage
-pnpm build
-pnpm size
-```
-
-项目使用 pnpm workspace 与 Turborepo 编排子包任务，核心模块覆盖率门槛为 90%。提交前 Husky 会运行 lint-staged，提交信息必须符合 Conventional Commits。
-
-参与开发请先阅读 [CONTRIBUTING.md](./CONTRIBUTING.md)；安全问题和隐私泄露请按 [SECURITY.md](./SECURITY.md) 的私下报告流程处理。
-
-## 发布到 GitHub 与 npm
-
-根包名称为 `@jasw/web-monitor`，默认 GitHub 仓库地址按 `https://github.com/jasw555/web-monitor` 配置。仓库尚未创建时，在 GitHub 新建一个空仓库（不要预先生成 README 或 `.gitignore`），然后在项目根目录执行：
-
-`packages/*` 下的 `@jasw/tracker-sdk-*` 是仅用于 Monorepo 构建的私有 workspace 包，不会作为 npm 依赖暴露给使用者；构建时它们会被合并进根包的 `dist`。
-
-```bash
-git init
-git add .
-git commit -m "feat: initialize web monitor sdk"
-git branch -M main
-git remote add origin https://github.com/jasw555/web-monitor.git
-git push -u origin main
-```
-
-如果仓库不是 `jasw555/web-monitor`，请同步修改 `package.json` 中的 `repository`、`homepage` 和 `bugs` 三个字段。
-
-npm 发布前确认 `@jasw` scope 属于当前账号，并登录用户名 `jasw`：
-
-```bash
-npm login
-npm whoami
-npm view @jasw/web-monitor
-```
-
-确认 `npm whoami` 输出为 `jasw` 后，按以下顺序验证和预览发布内容：
-
-```bash
-pnpm sync-version
-pnpm typecheck
-pnpm lint
-pnpm test:coverage
-pnpm build
-pnpm pack --dry-run
-npm publish --dry-run --access public
-npm publish --access public
-```
-
-`publishConfig.access` 已配置为 `public`，`--access public` 仍建议保留以避免 scoped 包被按私有包处理。若在支持 npm provenance 的 GitHub Actions 中发布，可以把最后一条改为 `npm publish --access public --provenance`。发布包只包含 `files` 字段声明的构建产物和文档；不要把 npm token 或 `.env` 文件提交到 Git。当前版本 `0.1.0` 若已经发布，后续发布必须先递增版本号并执行 `pnpm sync-version`。
 
 ## 许可证
 

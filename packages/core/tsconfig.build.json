@@ -5,7 +5,8 @@
     "outDir": "../../dist/core",
     "declaration": true,
     "declarationMap": false,
-    "emitDeclarationOnly": true
+    "emitDeclarationOnly": true,
+    "stripInternal": true
   },
   "include": ["src/**/*.ts"]
 }

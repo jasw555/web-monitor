@@ -4,8 +4,8 @@
 
 ## 开发环境
 
-- Node.js 20.19+；
-- pnpm 10+；
+- Node.js 24（最低 22.13，pnpm 11.18 的运行要求）；
+- pnpm 11.18；
 - 推荐使用 VS Code，并启用项目的 TypeScript、ESLint、Prettier 插件。
 
 安装依赖并运行完整检查：
@@ -16,7 +16,7 @@ pnpm typecheck
 pnpm lint
 pnpm test:coverage
 pnpm build
-pnpm size
+pnpm package:lint
 ```
 
 ## 目录约定
@@ -37,7 +37,7 @@ pnpm size
 5. 插件只能通过 `apply(context)` 注册监听器，并返回可重复调用的 cleanup；
 6. 协议新增字段使用 `snake_case`，并同步更新 README 的请求示例。
 
-同一个插件对象不要同时交给多个 `Tracker` 实例。插件会在实例字段中保存监听器和清理状态；需要多实例测试或微前端隔离时，为每个 Tracker 创建新的插件实例。
+插件每次 `apply(context)` 都必须创建独立的监听器与 cleanup 状态，不能把某次应用的可变状态保存在插件对象上。这样同一个插件对象可以安全注册到多个 `Tracker`，任意关闭顺序也不会遗留或复活全局监听器。
 
 ### 注释与文档
 
@@ -91,7 +91,7 @@ PR 描述应包含：
 - 包体积变化（如涉及构建）；
 - 兼容性和隐私影响。
 
-核心模块的 lines、functions、statements、branches 覆盖率不得低于 90%。若修改协议、生命周期或插件行为，请同步更新 CHANGELOG 和 README。
+core、utils 与四个内置插件全部纳入统一覆盖率统计，lines、functions、statements、branches 四项总体覆盖率均不得低于 90%。若修改协议、生命周期或插件行为，请同步更新 CHANGELOG 和 README。
 
 ## 发布流程
 
@@ -110,7 +110,7 @@ git remote add origin https://github.com/jasw555/web-monitor.git
 git push -u origin main
 ```
 
-不要把 npm token、环境变量文件或构建缓存提交到 Git；`.gitignore` 已忽略 `dist`、`coverage`、`.env*` 和依赖目录。
+不要把 npm token、环境变量文件或构建缓存提交到 Git；`.gitignore` 已忽略项目级 `.npmrc`、`dist`、`coverage`、`.env*` 和依赖目录。手动发布优先使用 `npm login` 写入用户级凭据，不要在仓库中保存 token。
 
 ### 发布 npm
 
@@ -122,14 +122,10 @@ npm whoami                         # 应显示 jasw
 npm view @jasw/web-monitor         # 确认包名可用或查看已发布版本
 ```
 
-发布前执行完整检查和打包预览：
+发布前执行完整检查和打包预览。`release:check` 会同步 workspace 版本，依次完成格式、类型、lint、覆盖率、构建、npm 类型/导出检查与完整依赖审计：
 
 ```bash
-pnpm sync-version
-pnpm typecheck
-pnpm lint
-pnpm test:coverage
-pnpm build
+pnpm release:check
 pnpm pack --dry-run
 npm publish --dry-run --access public
 ```

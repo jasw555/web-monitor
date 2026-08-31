@@ -10,7 +10,7 @@
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
     "noFallthroughCasesInSwitch": true,
-    "useDefineForClassFields": true,
+    "useDefineForClassFields": false,
     "verbatimModuleSyntax": true,
     "isolatedModules": true,
     "esModuleInterop": true,

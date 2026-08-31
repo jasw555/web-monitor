@@ -4,11 +4,17 @@
  * 接口采用与 core 兼容的最小定义，插件可以单独发布和按需引入，不必携带 core 的运行时代码。
  */
 /** 传给 Tracker.report 的最小事件结构。 */
+export type JsonPrimitive = string | number | boolean | null;
+export type JsonValue = JsonPrimitive | JsonObject | readonly JsonValue[];
+export interface JsonObject {
+  [key: string]: JsonValue;
+}
+
 export interface EventInput {
   readonly event_type: string;
-  readonly payload?: Record<string, unknown>;
-  readonly tags?: Record<string, unknown>;
-  readonly extra?: Record<string, unknown>;
+  readonly payload?: JsonObject;
+  readonly tags?: JsonObject;
+  readonly extra?: JsonObject;
 }
 
 /** 与 core 错误形状兼容的插件错误。 */
@@ -45,6 +51,9 @@ type HistoryAction = 'push_state' | 'replace_state';
 type HistoryMethodName = 'pushState' | 'replaceState';
 type HistoryMethod = (...args: never[]) => unknown;
 const HISTORY_NEXT = Symbol.for('jasw.tracker.history.next');
+const SENSITIVE_KEY = /password|token|secret|authorization|api[_-]?key/i;
+const URL_PARAMETER = /([?&#])([^?&#=\s]+)=([^&#\s]+)/gi;
+const SAFE_MONITOR_ID = /^[A-Za-z][A-Za-z0-9:_-]{0,63}$/;
 
 interface HistoryWrapper extends HistoryMethod {
   [HISTORY_NEXT]?: HistoryMethod;
@@ -73,29 +82,44 @@ function safeString(value: unknown): string | undefined {
  * 为按需引入 ActionPlugin 的应用增加 core 运行时依赖。参数数量为 q 时为 O(q)。
  */
 function filterUrl(value: string): string {
-  if (!value) {
-    return value;
-  }
-
   try {
-    const base =
-      typeof window !== 'undefined' && window.location ? window.location.href : 'http://localhost/';
-    const parsed = new URL(value, base);
+    const parsed = new URL(value, window.location.href);
     for (const [key] of parsed.searchParams) {
-      if (/password|token|secret/i.test(key)) {
+      if (SENSITIVE_KEY.test(key)) {
         parsed.searchParams.set(key, '[REDACTED]');
       }
     }
+    const queryIndex = parsed.hash.indexOf('?');
+    const hashQuery = queryIndex >= 0 ? parsed.hash.slice(queryIndex + 1) : parsed.hash.slice(1);
+    if (hashQuery.includes('=')) {
+      const params = new URLSearchParams(hashQuery);
+      for (const [key] of params) {
+        if (SENSITIVE_KEY.test(key)) params.set(key, '[REDACTED]');
+      }
+      parsed.hash =
+        queryIndex >= 0
+          ? `${parsed.hash.slice(0, queryIndex + 1)}${params.toString()}`
+          : `#${params.toString()}`;
+    }
     return parsed.href;
   } catch {
-    return value;
+    return redactUrlText(value);
   }
 }
 
+function redactUrlText(value: string): string {
+  return value.replace(URL_PARAMETER, (parameter, prefix: string, encodedKey: string) => {
+    let key = encodedKey;
+    try {
+      key = decodeURIComponent(encodedKey);
+    } catch {
+      // 非法转义仍按原始键检查。
+    }
+    return SENSITIVE_KEY.test(key) ? `${prefix}${encodedKey}=%5BREDACTED%5D` : parameter;
+  });
+}
+
 function currentUrl(): string {
-  if (typeof window === 'undefined') {
-    return '';
-  }
   try {
     return filterUrl(window.location.href);
   } catch {
@@ -104,22 +128,41 @@ function currentUrl(): string {
 }
 
 /**
- * 提取点击目标的低基数摘要：最多向上找 6 层，只读取 tag/id/class，且截断 class。
- * 不读取 input value 或文本内容，避免把用户输入带进监控数据。
+ * 提取点击目标的低敏感摘要：最多向上找 6 层，只自动读取标签名。
+ * DOM id/class 可能由邮箱、手机号等业务数据动态生成，因此默认不上传；需要聚合点击目标时，
+ * 由应用显式提供不含个人信息的 `data-monitor-id`。时间复杂度 O(1)，最多检查 6 个祖先。
  */
-function elementDetails(target: EventTarget | null): Record<string, unknown> {
+function readAttribute(target: Record<string, unknown>, name: string): string | undefined {
+  if (typeof target.getAttribute !== 'function') return undefined;
+  try {
+    return safeString(Reflect.apply(target.getAttribute, target, [name]));
+  } catch {
+    return undefined;
+  }
+}
+
+function hasAttribute(target: Record<string, unknown>, name: string): boolean {
+  if (typeof target.hasAttribute !== 'function') return false;
+  try {
+    return Reflect.apply(target.hasAttribute, target, [name]) === true;
+  } catch {
+    return false;
+  }
+}
+
+function elementDetails(target: EventTarget | null): JsonObject | null {
   let current: unknown = target;
   let depth = 0;
+  let details: JsonObject | null = null;
   while (current && depth < 6) {
     if (isRecord(current)) {
+      if (hasAttribute(current, 'data-monitor-ignore')) return null;
       const tagName = safeString(current.tagName);
-      if (tagName) {
-        const id = safeString(current.id);
-        const className = safeString(current.className);
-        return {
+      if (tagName && !details) {
+        const monitorId = readAttribute(current, 'data-monitor-id');
+        details = {
           target_tag: tagName.toLowerCase(),
-          ...(id ? { target_id: id } : {}),
-          ...(className ? { target_class: className.slice(0, 200) } : {}),
+          ...(monitorId && SAFE_MONITOR_ID.test(monitorId) ? { target_monitor_id: monitorId } : {}),
         };
       }
       current = current.parentElement;
@@ -128,10 +171,10 @@ function elementDetails(target: EventTarget | null): Record<string, unknown> {
     }
     depth += 1;
   }
-  return {};
+  return details ?? {};
 }
 
-function reportSafely(context: PluginContext, payload: Record<string, unknown>): void {
+function reportSafely(context: PluginContext, payload: JsonObject): void {
   try {
     context.report({ event_type: 'action', payload });
   } catch {
@@ -148,28 +191,24 @@ function reportSafely(context: PluginContext, payload: Record<string, unknown>):
 export class ActionPlugin implements TrackerPlugin {
   public readonly name = 'action';
 
-  private cleanup: (() => void) | null = null;
-
   /** 安装 click、History API、popstate 和 hashchange 监听器。 */
   public apply(context: PluginContext): void | (() => void) {
-    if (this.cleanup) {
-      return this.cleanup;
-    }
-
     if (typeof window === 'undefined') {
-      const noop = (): void => undefined;
-      this.cleanup = noop;
-      return noop;
+      return (): void => undefined;
     }
 
     const cleanups: Array<() => void> = [];
+    let active = true;
     const onClick: EventListener = (event) => {
       try {
+        if (!active) return;
         const click = event as MouseEvent;
+        const details = elementDetails(click.target);
+        if (details === null) return;
         reportSafely(context, {
           action_type: 'click',
           route_url: currentUrl(),
-          ...elementDetails(click.target),
+          ...details,
         });
       } catch {
         // 目标节点结构不完整时跳过本次点击。
@@ -188,26 +227,20 @@ export class ActionPlugin implements TrackerPlugin {
     }
 
     const onPopState: EventListener = () => {
-      try {
-        reportSafely(context, {
-          action_type: 'navigation',
-          navigation_type: 'pop_state',
-          route_url: currentUrl(),
-        });
-      } catch {
-        // 读取导航信息失败时跳过当前记录。
-      }
+      if (!active) return;
+      reportSafely(context, {
+        action_type: 'navigation',
+        navigation_type: 'pop_state',
+        route_url: currentUrl(),
+      });
     };
     const onHashChange: EventListener = () => {
-      try {
-        reportSafely(context, {
-          action_type: 'navigation',
-          navigation_type: 'hash_change',
-          route_url: currentUrl(),
-        });
-      } catch {
-        // 读取 hash 信息失败时跳过当前记录。
-      }
+      if (!active) return;
+      reportSafely(context, {
+        action_type: 'navigation',
+        navigation_type: 'hash_change',
+        route_url: currentUrl(),
+      });
     };
     try {
       cleanups.push(context.addListener(window, 'popstate', onPopState));
@@ -216,7 +249,11 @@ export class ActionPlugin implements TrackerPlugin {
       // 部分宿主没有这两个事件；click 和 History 仍可独立工作。
     }
 
-    const cleanup = (): void => {
+    let cleaned = false;
+    return (): void => {
+      if (cleaned) return;
+      cleaned = true;
+      active = false;
       for (const remove of cleanups.splice(0)) {
         try {
           remove();
@@ -224,10 +261,7 @@ export class ActionPlugin implements TrackerPlugin {
           // 继续清理其余监听器。
         }
       }
-      this.cleanup = null;
     };
-    this.cleanup = cleanup;
-    return cleanup;
   }
 
   /**
@@ -241,6 +275,7 @@ export class ActionPlugin implements TrackerPlugin {
 
     const originals: Partial<Record<HistoryMethodName, HistoryMethod>> = {};
     const wrappers: Partial<Record<HistoryMethodName, HistoryWrapper>> = {};
+    let active = true;
 
     for (const methodName of ['pushState', 'replaceState'] as const) {
       let original: HistoryMethod;
@@ -258,15 +293,12 @@ export class ActionPlugin implements TrackerPlugin {
       const wrapped = ((...args: never[]): void => {
         const next = wrapped[HISTORY_NEXT] ?? original;
         next.apply(history, args);
-        try {
-          reportSafely(context, {
-            action_type: 'navigation',
-            navigation_type: action,
-            route_url: currentUrl(),
-          });
-        } catch {
-          // 路由记录失败时保留 History API 的原有行为。
-        }
+        if (!active) return;
+        reportSafely(context, {
+          action_type: 'navigation',
+          navigation_type: action,
+          route_url: currentUrl(),
+        });
       }) as HistoryWrapper;
       wrapped[HISTORY_NEXT] = original;
       try {
@@ -278,6 +310,7 @@ export class ActionPlugin implements TrackerPlugin {
     }
 
     return (): void => {
+      active = false;
       for (const methodName of ['pushState', 'replaceState'] as const) {
         const original = originals[methodName];
         const wrapped = wrappers[methodName];

@@ -7,9 +7,13 @@ import { defineConfig, type UserConfig } from 'vite';
 /** package.json 中构建配置会读取的最小元数据结构。 */
 interface PackageJson {
   readonly name?: unknown;
+  readonly version?: unknown;
   readonly dependencies?: unknown;
   readonly peerDependencies?: unknown;
 }
+
+const rootPackage = readPackageJson(resolve(import.meta.dirname, '..'));
+const sdkVersion = typeof rootPackage.version === 'string' ? rootPackage.version : '0.0.0';
 
 /** 各 workspace 库构建共用的选项。 */
 export interface LibraryBuildOptions {
@@ -94,6 +98,9 @@ export function createLibraryViteConfig(options: LibraryBuildOptions = {}): User
 
   return defineConfig({
     root: packageRoot,
+    define: {
+      __JASW_SDK_VERSION__: JSON.stringify(sdkVersion),
+    },
     // 源码和声明文件保留注释，运行时入口不携带 JSDoc，避免文档影响 gzip 体积。
     esbuild: {
       legalComments: 'none',

@@ -1,8 +1,16 @@
-/** 事件扩展字段中最常见的 JSON 原子值。 */
-export type Primitive = string | number | boolean | null;
+/** JSON 协议允许的原子值。 */
+export type JsonPrimitive = string | number | boolean | null;
 
-/** 不限制具体业务键名的 JSON 对象；SDK 不会修改调用方传入的对象。 */
-export type JsonObject = Record<string, unknown>;
+/** 递归 JSON 值；与 SDK 运行时的序列化校验保持一致。 */
+export type JsonValue = JsonPrimitive | JsonObject | readonly JsonValue[];
+
+/** 不限制业务键名、但限制值为递归 JSON 数据的对象。 */
+export interface JsonObject {
+  [key: string]: JsonValue;
+}
+
+/** @deprecated 请使用 `JsonPrimitive`。 */
+export type Primitive = JsonPrimitive;
 
 /**
  * 同步 API 的统一返回类型。
@@ -135,7 +143,9 @@ export interface EnvironmentInfo {
 
 /** 浏览器 Storage 的最小结构，便于 SSR、隐私模式和测试注入内存实现。 */
 export interface StorageLike {
+  readonly length?: number;
   getItem(key: string): string | null;
+  key?(index: number): string | null;
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
 }

@@ -27,9 +27,12 @@ export function getStorage(kind: 'local' | 'session'): StorageLike {
     if (!candidate) {
       return fallback;
     }
-    const probeKey = '__jasw_tracker_probe__';
+    // 使用近乎不可能与业务键冲突的临时键；即使发生碰撞，也会恢复原值。
+    const probeKey = `__jasw_tracker_probe_${Date.now()}_${Math.random().toString(36).slice(2)}__`;
+    const previous = candidate.getItem(probeKey);
     candidate.setItem(probeKey, '1');
-    candidate.removeItem(probeKey);
+    if (previous === null) candidate.removeItem(probeKey);
+    else candidate.setItem(probeKey, previous);
     return candidate;
   } catch {
     return fallback;
