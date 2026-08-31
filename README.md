@@ -2,8 +2,6 @@
 
 一个面向 Web 应用的轻量级全链路监控 SDK。它以插件为边界采集错误、性能、行为和页面浏览，使用空闲批量上报，运行时零第三方依赖，并兼容 Chrome 80+ 与 Safari 14+。
 
-[![CI](https://github.com/jasw555/web-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/jasw555/web-monitor/actions/workflows/ci.yml)
-
 ## 特性
 
 - TypeScript `strict` 类型与 `Result<T, E>` 错误模型；
