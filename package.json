@@ -1,6 +1,6 @@
 {
   "name": "@jasw/web-monitor",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": false,
   "description": "Lightweight, plugin-based frontend monitoring SDK for web performance, errors, and user actions.",
   "author": {
@@ -166,6 +166,7 @@
     "README.md",
     "CHANGELOG.md",
     "CONTRIBUTING.md",
+    "RELEASING.md",
     "SECURITY.md",
     "LICENSE"
   ],

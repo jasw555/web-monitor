@@ -93,47 +93,8 @@ PR 描述应包含：
 
 core、utils 与四个内置插件全部纳入统一覆盖率统计，lines、functions、statements、branches 四项总体覆盖率均不得低于 90%。若修改协议、生命周期或插件行为，请同步更新 CHANGELOG 和 README。
 
-## 发布流程
+## 发布
 
-### 首次创建 GitHub 仓库
+发布只由拥有 `@jasw` scope 权限的维护者执行。版本准备、质量检查、tarball 审计、GitHub 推送、npm 发布和发布后验证统一记录在 [RELEASING.md](./RELEASING.md)。
 
-根包的公开仓库地址配置为 `https://github.com/jasw555/web-monitor`。如果实际仓库名称不同，请同时修改根 `package.json` 的 `repository`、`homepage` 和 `bugs` 字段。
-
-当前工作区不包含 Git 历史时，可以在 GitHub 创建一个空仓库后执行：
-
-```bash
-git init
-git add .
-git commit -m "feat: initialize web monitor sdk"
-git branch -M main
-git remote add origin https://github.com/jasw555/web-monitor.git
-git push -u origin main
-```
-
-不要把 npm token、环境变量文件或构建缓存提交到 Git；`.gitignore` 已忽略项目级 `.npmrc`、`dist`、`coverage`、`.env*` 和依赖目录。手动发布优先使用 `npm login` 写入用户级凭据，不要在仓库中保存 token。
-
-### 发布 npm
-
-`@jasw/web-monitor` 是 scoped public package。发布账号必须拥有 `@jasw` scope；`publishConfig.access` 已设置为 `public`，但仍建议显式检查登录身份：
-
-```bash
-npm login
-npm whoami                         # 应显示 jasw
-npm view @jasw/web-monitor         # 确认包名可用或查看已发布版本
-```
-
-发布前执行完整检查和打包预览。`release:check` 会同步 workspace 版本，依次完成格式、类型、lint、覆盖率、构建、npm 类型/导出检查与完整依赖审计：
-
-```bash
-pnpm release:check
-pnpm pack --dry-run
-npm publish --dry-run --access public
-```
-
-确认 `pnpm pack --dry-run` 只包含 `dist`、`.env.example`、README、CHANGELOG、CONTRIBUTING、SECURITY 和 LICENSE 后再发布：
-
-```bash
-npm publish --access public
-```
-
-在支持 npm provenance 的 GitHub Actions 中，可以将命令改为 `npm publish --access public --provenance`。不要把 Automation Token 写入仓库；CI 中应使用 GitHub Secrets 或 npm Trusted Publishing（OIDC）。已发布版本不能重复上传同一版本号，需先递增根 `package.json` 的 `version`，再运行 `pnpm sync-version`。
+不要把 npm token、真实环境变量、构建缓存或项目级 `.npmrc` 提交到 Git。

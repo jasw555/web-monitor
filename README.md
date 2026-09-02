@@ -692,6 +692,13 @@ export const OnlinePlugin: TrackerPlugin = {
 tracker.use(OnlinePlugin);
 ```
 
+## 项目文档
+
+- [贡献指南](./CONTRIBUTING.md)：开发环境、编码规范、测试、Commit 与 Pull Request；
+- [发布指南](./RELEASING.md)：版本准备、发布检查、npm 发布与发布后验证；
+- [更新日志](./CHANGELOG.md)：版本变更、修复和安全说明；
+- [安全策略](./SECURITY.md)：漏洞报告与敏感信息处理。
+
 ## 许可证
 
 MIT，详见 [LICENSE](./LICENSE)。
