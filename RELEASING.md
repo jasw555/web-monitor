@@ -4,6 +4,10 @@
 
 ## 发布原则
 
+本仓库只发布根 SDK 包 `@jasw/web-monitor`，内部 workspace 保持 private。监控后台、服务端和演示已移入独立工程 `web-monitor-platform`，由它单独管理源码和部署，不发布 npm。不要使用递归发布命令。
+
+`pnpm build` / `pnpm build:sdk` 只构建 SDK，根 dist 只存放 SDK。发布前检查 tarball 不含应用、数据库内容或 .local，并确认公开入口的 ESM/CJS 和声明文件完整。新增公开能力必须使用新的版本号发布，并同步更新依赖该包的工程。
+
 - npm 已发布版本不可覆盖；每次发布都必须使用新的语义化版本号；
 - 先把对应源码提交并推送到 GitHub，再发布 npm，避免包元数据指向旧代码；
 - 发布前必须通过完整质量检查和 tarball 内容预览；
@@ -54,6 +58,7 @@ pnpm sync-version
 
 ```bash
 pnpm install --frozen-lockfile
+pnpm exec playwright install chromium
 pnpm release:check
 ```
 
@@ -86,6 +91,7 @@ npm publish --dry-run --access public
 - `dist/` 下的 ESM、CJS、类型声明和 Source Map；
 - `README.md`、`CHANGELOG.md`、`CONTRIBUTING.md`、`RELEASING.md`、`SECURITY.md`；
 - `LICENSE`、`.env.example` 和 `package.json`。
+- `docs/network.md` 网络插件接入指南。
 
 不得包含源码目录、测试、`coverage`、`.turbo`、真实 `.env`、项目级 `.npmrc`、token 或私钥。`package.json` 中的 `name`、`version`、`repository`、`exports`、`sideEffects` 和 `publishConfig.access` 也应与本次发布一致。
 
@@ -97,7 +103,7 @@ npm publish --dry-run --access public
 git diff --check
 git status --short
 git add .
-git commit -m "chore(release): v0.1.2"
+git commit -m "chore(release): v<version>"
 git push origin main
 ```
 
@@ -125,8 +131,8 @@ Registry 索引可能比上传完成稍晚，先用 npm CLI 核对权威数据�
 
 ```bash
 npm view @jasw/web-monitor dist-tags version time --json
-npm view @jasw/web-monitor@0.1.2 readmeFilename
-npm pack @jasw/web-monitor@0.1.2 --dry-run --json --ignore-scripts
+npm view @jasw/web-monitor@<version> readmeFilename
+npm pack @jasw/web-monitor@<version> --dry-run --json --ignore-scripts
 ```
 
 示例版本号必须替换为实际版本。确认以下内容：
@@ -140,8 +146,8 @@ npm pack @jasw/web-monitor@0.1.2 --dry-run --json --ignore-scripts
 验证通过后创建并推送与发布提交对应的 Git tag：
 
 ```bash
-git tag v0.1.2
-git push origin v0.1.2
+git tag v<version>
+git push origin v<version>
 ```
 
 ## 发布异常处理

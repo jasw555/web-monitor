@@ -45,6 +45,12 @@ jobs:
       - name: Test with coverage
         run: pnpm test:coverage
 
+      - name: Install browser for integration tests
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Test in Chromium
+        run: pnpm test:browser
+
       - name: Build and check size
         run: pnpm build
 

@@ -5,6 +5,7 @@ export { detectEnv, getPageTitle, getPageUrl } from './environment';
 export { TrackerError } from './errors';
 export { QueueManager } from './queue';
 export type {
+  CloseOptions,
   EnvironmentInfo,
   EventInput,
   FlushResult,

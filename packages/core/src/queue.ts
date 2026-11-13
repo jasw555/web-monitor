@@ -39,6 +39,11 @@ interface QueueClaim {
   readonly event_ids: readonly string[];
 }
 
+interface SerializedEvent {
+  readonly json: string;
+  readonly bytes: number;
+}
+
 export interface QueueCheckpoint {
   readonly retainedEventIds: ReadonlySet<string>;
   readonly hadScheduledUpload: boolean;
@@ -74,11 +79,17 @@ export class QueueManager {
   private readonly storage: StorageLike;
   private readonly ownerId: string | undefined;
   private readonly sendBatch: QueueManagerOptions['sendBatch'];
+  private readonly serializedEvents = new WeakMap<ReportEvent, SerializedEvent>();
   private queue: ReportEvent[];
   private preservedQueue: ReportEvent[] = [];
   private _flushPromise: Promise<FlushResult> | null = null;
   private _isFlushing = false;
   private _currentController: AbortController | null = null;
+  private currentBatch: readonly ReportEvent[] = [];
+  private hiddenFlushPromise: Promise<FlushResult> | null = null;
+  private hiddenController: AbortController | null = null;
+  private hiddenUploadScheduled = false;
+  private queueGeneration = 0;
   private idleHandle: number | ReturnType<typeof setTimeout> | null = null;
   private idleScheduler: 'idle' | 'timeout' | null = null;
   private retryHandle: ReturnType<typeof setTimeout> | null = null;
@@ -89,6 +100,7 @@ export class QueueManager {
   private onlineCleanup: (() => void) | null = null;
   private leaseHandle: ReturnType<typeof setInterval> | null = null;
   private leaseUntil = 0;
+  private leaseRenewedAt: number | null = null;
   private uploadSuspensions = 0;
 
   /** 恢复当前实例与可接管的离线事件；构造函数本身不会同步发起网络请求。 */
@@ -222,7 +234,10 @@ export class QueueManager {
       });
     }
     this.reconcileClaimedEvents();
-    if (this._flushPromise) return this._flushPromise;
+    if (this._flushPromise) {
+      return preferBeacon ? this.flushHiddenTail(timeout, externalSignal) : this._flushPromise;
+    }
+    if (preferBeacon && this.hiddenFlushPromise) return this.hiddenFlushPromise;
     const preflight = readAbortState(externalSignal);
     if (!preflight.ok) return Promise.resolve(preflight.result);
     if (this.queue.length === 0) return Promise.resolve({ success: true, sent: 0 });
@@ -237,48 +252,83 @@ export class QueueManager {
     this._isFlushing = true;
 
     const state = { sent: 0 };
-    const timeoutMs = Number.isFinite(timeout) ? Math.max(0, timeout) : 5000;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let externalAbortListener: (() => void) | undefined;
-
-    const uploadTask = this.uploadAll(controller.signal, state, operation, preferBeacon).catch(
-      (cause: unknown): FlushResult => ({
-        success: false,
-        sent: state.sent,
-        error: toTrackerError('NETWORK_ERROR', '队列刷新失败', cause),
-      }),
+    const resultPromise = runFlush(
+      () => this.uploadAll(controller.signal, state, operation, preferBeacon),
+      controller,
+      state,
+      timeout,
+      externalSignal,
     );
-    const interruptTask = new Promise<FlushResult>((resolve) => {
-      let interrupted = false;
-      const interrupt = (code: 'TIMEOUT' | 'ABORTED', message: string): void => {
-        if (interrupted) return;
-        interrupted = true;
-        controller.abort();
-        resolve({ success: false, sent: state.sent, error: toTrackerError(code, message) });
-      };
-      timer = setTimeout(() => interrupt('TIMEOUT', '上报请求超时'), timeoutMs);
-      if (!externalSignal) return;
-      try {
-        externalAbortListener = () => interrupt('ABORTED', '上报请求已取消');
-        externalSignal.addEventListener('abort', externalAbortListener, { once: true });
-      } catch {
-        interrupt('ABORTED', '上报请求取消监听失败');
-      }
-    });
-
-    const resultPromise = Promise.race([uploadTask, interruptTask]);
     this._flushPromise = resultPromise;
     void resultPromise.then((result) => {
-      this.finishFlush(resultPromise, result, controller, operation, timer);
-      if (externalAbortListener) {
-        try {
-          externalSignal?.removeEventListener('abort', externalAbortListener);
-        } catch {
-          // 某些宿主 Signal 只实现 add；结果已交付，不再让清理异常外溢。
-        }
-      }
+      this.finishFlush(resultPromise, result, controller, operation);
     });
     return resultPromise;
+  }
+
+  /** 隐藏时立即提交尚未发起的尾批次，保留普通请求及其独立的 sent 统计。 */
+  private flushHiddenTail(timeout: number, externalSignal?: AbortSignal): Promise<FlushResult> {
+    if (this.hiddenFlushPromise) return this.hiddenFlushPromise;
+    const preflight = readAbortState(externalSignal);
+    if (!preflight.ok) return Promise.resolve(preflight.result);
+    const excluded = new Set(this.currentBatch);
+    if (!this.queue.some((event) => !excluded.has(event))) {
+      return Promise.resolve({ success: true, sent: 0 });
+    }
+
+    const generation = this.queueGeneration;
+    const controller = new AbortController();
+    this.hiddenController = controller;
+    const state = { sent: 0 };
+    const promise = runFlush(
+      () => this.uploadHiddenTail(controller.signal, generation, excluded, state),
+      controller,
+      state,
+      timeout,
+      externalSignal,
+    );
+    this.hiddenFlushPromise = promise;
+    void promise.then((result) => {
+      if (this.hiddenFlushPromise !== promise) return;
+      this.hiddenFlushPromise = null;
+      this.hiddenController = null;
+      if (!result.success) controller.abort();
+      if (!this._flushPromise && !this._isClosed && this.queue.length > 0) {
+        if (!result.success && isRetryable(result)) this.scheduleRetry();
+        else this.scheduleUpload();
+      }
+    });
+    return promise;
+  }
+
+  private async uploadHiddenTail(
+    signal: AbortSignal,
+    generation: number,
+    excluded: ReadonlySet<ReportEvent>,
+    state: { sent: number },
+  ): Promise<FlushResult> {
+    while (true) {
+      this.reconcileClaimedEvents();
+      if (signal.aborted || generation !== this.queueGeneration) return abortedResult(state.sent);
+      const pending = this.queue.filter((event) => !excluded.has(event));
+      if (pending.length === 0) return { success: true, sent: state.sent };
+      const batch = this.createBatch(pending);
+      if (batch.length === 0) {
+        return {
+          success: false,
+          sent: state.sent,
+          error: toTrackerError('INVALID_EVENT', '队首事件超过批次字节限制'),
+        };
+      }
+      const result = await this.sendBatch(batch, signal, true);
+      this.reconcileClaimedEvents();
+      if (signal.aborted || generation !== this.queueGeneration) return abortedResult(state.sent);
+      if (!result.ok) return { success: false, sent: state.sent, error: result.error };
+      const acknowledged = new Set(batch);
+      this.queue = this.queue.filter((event) => !acknowledged.has(event));
+      state.sent += batch.length;
+      this.persistQueue();
+    }
   }
 
   /**
@@ -326,8 +376,11 @@ export class QueueManager {
     preferBeacon: boolean,
   ): Promise<FlushResult> {
     while (this.queue.length > 0) {
+      // hidden 通道只发送在途批次之外的事件；普通通道等其结束后再继续，避免重复取批。
+      if (this.hiddenFlushPromise) await this.hiddenFlushPromise;
       this.reconcileClaimedEvents();
       if (!this.isOperationActive(operation, signal)) return abortedResult(state.sent);
+      if (this.queue.length === 0) break;
       const batch = this.createBatch();
       if (batch.length === 0) {
         return {
@@ -337,6 +390,7 @@ export class QueueManager {
         };
       }
 
+      this.currentBatch = batch;
       const result = await this.sendBatch(batch, signal, preferBeacon);
       this.reconcileClaimedEvents();
       if (!this.isOperationActive(operation, signal)) return abortedResult(state.sent);
@@ -347,6 +401,7 @@ export class QueueManager {
         return abortedResult(state.sent);
       }
       this.queue.splice(0, batch.length);
+      if (this.currentBatch === batch) this.currentBatch = [];
       state.sent += batch.length;
       this.persistQueue();
     }
@@ -354,12 +409,12 @@ export class QueueManager {
   }
 
   /** 按条数和序列化字节数生成一个前缀批次，时间复杂度 O(k)，k <= 10。 */
-  private createBatch(): ReportEvent[] {
+  private createBatch(events: readonly ReportEvent[] = this.queue): ReportEvent[] {
     const batch: ReportEvent[] = [];
     let bytes = jsonByteLength({ app_id: this.appId, events: [] });
-    for (const event of this.queue) {
+    for (const event of events) {
       if (batch.length >= BATCH_SIZE) break;
-      const nextBytes = jsonByteLength(event) + (batch.length > 0 ? 1 : 0);
+      const nextBytes = this.serializeEvent(event).bytes + (batch.length > 0 ? 1 : 0);
       if (bytes + nextBytes > MAX_BATCH_BYTES) break;
       batch.push(event);
       bytes += nextBytes;
@@ -372,13 +427,12 @@ export class QueueManager {
     result: FlushResult,
     controller: AbortController,
     operation: number,
-    timer: ReturnType<typeof setTimeout> | undefined,
   ): void {
-    if (timer !== undefined) clearTimeout(timer);
     if (this._flushPromise !== promise) return;
 
     this._flushPromise = null;
     this._isFlushing = false;
+    this.currentBatch = [];
     if (this.activeOperation === operation) this.activeOperation = 0;
     if (this._currentController === controller) this._currentController = null;
     if (!result.success) controller.abort();
@@ -399,6 +453,11 @@ export class QueueManager {
   }
 
   private invalidateActiveOperation(): void {
+    this.queueGeneration += 1;
+    this.hiddenController?.abort();
+    this.hiddenController = null;
+    this.hiddenFlushPromise = null;
+    this.currentBatch = [];
     this.activeOperation = 0;
     this._currentController?.abort();
     this._currentController = null;
@@ -414,13 +473,28 @@ export class QueueManager {
   }
 
   private scheduleUpload(): void {
+    if (this._isClosed || this.queue.length === 0 || this.uploadSuspensions > 0) return;
+    if (isPageHidden()) {
+      if (!this.hiddenUploadScheduled) {
+        this.hiddenUploadScheduled = true;
+        // 原生事件可能在监听器之间执行微任务；后装 listener 的新增事件需自行刷新。
+        // 构造/插件安装仍同步结束后才进入传输，失败事务可在此之前撤销事件。
+        void Promise.resolve()
+          .then(() => {
+            this.hiddenUploadScheduled = false;
+            if (this._isClosed || this.uploadSuspensions > 0) return;
+            if (isPageHidden()) return this.flush(3000, undefined, true);
+            this.scheduleUpload();
+          })
+          .catch(() => undefined);
+      }
+      return;
+    }
     if (
-      this._isClosed ||
-      this.queue.length === 0 ||
       this.idleHandle !== null ||
       this.retryHandle !== null ||
       this._isFlushing ||
-      this.uploadSuspensions > 0
+      this.hiddenFlushPromise !== null
     ) {
       return;
     }
@@ -598,7 +672,8 @@ export class QueueManager {
       ...(this.ownerId ? { owner_id: this.ownerId, lease_until: this.leaseUntil } : {}),
       events: [],
     };
-    const fitted = fitPersistenceLimit(combined, jsonByteLength(envelope));
+    const serializedEnvelope = JSON.stringify(envelope);
+    const fitted = this.fitPersistenceLimit(combined, stringByteLength(serializedEnvelope));
     // clear(true) 明确要求保留既有缓存；空间不足时宁可只让新事件留在内存等待发送，
     // 也不能用一次后续 report 静默挤掉 preservedQueue 中的旧离线事件。
     if (
@@ -607,11 +682,40 @@ export class QueueManager {
     ) {
       return false;
     }
-    const value: PersistedQueue = {
-      ...envelope,
-      events: fitted,
-    };
-    return safeWrite(this.storage, this.storageKey(), JSON.stringify(value));
+    // events 是信封最后一个字段，保留其左方括号并拼接不可变事件快照。
+    // 每次 add 仍立即落盘；缓存只省去旧事件的重复序列化，不增加崩溃丢失窗口。
+    const value = `${serializedEnvelope.slice(0, -2)}${fitted
+      .map((event) => this.serializeEvent(event).json)
+      .join(',')}]}`;
+    return safeWrite(this.storage, this.storageKey(), value);
+  }
+
+  /** 队列只保存自有深快照；WeakMap 不会延长已发送事件的生命周期。 */
+  private serializeEvent(event: ReportEvent): SerializedEvent {
+    const cached = this.serializedEvents.get(event);
+    if (cached) return cached;
+    const json = JSON.stringify(event);
+    const serialized = { json, bytes: stringByteLength(json) };
+    this.serializedEvents.set(event, serialized);
+    return serialized;
+  }
+
+  /** 优先保留最新完整事件；字节统计复用缓存，避免反复扫描历史 payload。 */
+  private fitPersistenceLimit(
+    events: readonly ReportEvent[],
+    envelopeBytes: number,
+  ): ReportEvent[] {
+    const result: ReportEvent[] = [];
+    let bytes = envelopeBytes;
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index];
+      if (!event) continue;
+      const next = this.serializeEvent(event).bytes + (result.length > 0 ? 1 : 0);
+      if (bytes + next > MAX_PERSISTED_BYTES) break;
+      bytes += next;
+      result.push(event);
+    }
+    return result.reverse();
   }
 
   private storageKeyForOwner(ownerId?: string): string {
@@ -791,16 +895,27 @@ export class QueueManager {
       ...(this.ownerId ? { owner_id: this.ownerId, lease_until: this.leaseUntil } : {}),
       events: [],
     };
-    return fitPersistenceLimit(combined, jsonByteLength(envelope)).length === combined.length;
+    return this.fitPersistenceLimit(combined, jsonByteLength(envelope)).length === combined.length;
   }
 
   private renewLease(): void {
     if (!this.ownerId || this._isClosed) return;
-    this.leaseUntil = Date.now() + LEASE_DURATION;
+    const now = Date.now();
+    // 普通入队复用最近心跳的租约；时间回拨或到达心跳周期时重新写入。
+    if (
+      this.leaseRenewedAt !== null &&
+      now >= this.leaseRenewedAt &&
+      now - this.leaseRenewedAt < LEASE_REFRESH_INTERVAL
+    ) {
+      return;
+    }
+    this.leaseUntil = now + LEASE_DURATION;
     const owners = this.readOwners().filter((owner) => owner.owner_id !== this.ownerId);
     owners.push({ owner_id: this.ownerId, lease_until: this.leaseUntil });
     this.writeOwners(owners);
-    safeWrite(this.storage, this.leaseKeyForOwner(this.ownerId), String(this.leaseUntil));
+    if (safeWrite(this.storage, this.leaseKeyForOwner(this.ownerId), String(this.leaseUntil))) {
+      this.leaseRenewedAt = now;
+    }
   }
 
   private releaseLease(): void {
@@ -918,7 +1033,9 @@ export class QueueManager {
     this.preservedQueue = this.preservedQueue.filter((event) => !claimedIds.has(event.event_id));
     const removed =
       queueLength - this.queue.length + (preservedLength - this.preservedQueue.length);
-    if (removed > 0 && this._isFlushing) this.invalidateActiveOperation();
+    if (removed > 0 && (this._isFlushing || this.hiddenFlushPromise)) {
+      this.invalidateActiveOperation();
+    }
     // 先把过滤后的权威快照落盘，再删除 tombstone；写入失败时保留标记供下次重试。
     if (this.writeQueueSnapshot()) safeRemove(this.storage, key);
     return removed;
@@ -944,6 +1061,63 @@ export class QueueManager {
     }
     return ownerIds;
   }
+}
+
+function isPageHidden(): boolean {
+  try {
+    return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  } catch {
+    return false;
+  }
+}
+
+/** 两个传输通道共用超时、取消和异常隔离，完成后统一释放监听器及定时器。 */
+function runFlush(
+  upload: () => Promise<FlushResult>,
+  controller: AbortController,
+  state: { readonly sent: number },
+  timeout: number,
+  externalSignal?: AbortSignal,
+): Promise<FlushResult> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const interruptTask = new Promise<FlushResult>((resolve) => {
+    let interrupted = false;
+    const interrupt = (code: 'TIMEOUT' | 'ABORTED', message: string): void => {
+      if (interrupted) return;
+      interrupted = true;
+      resolve({ success: false, sent: state.sent, error: toTrackerError(code, message) });
+      controller.abort();
+    };
+    onAbort = () => interrupt('ABORTED', '上报请求已取消');
+    controller.signal.addEventListener('abort', onAbort, { once: true });
+    timer = setTimeout(
+      () => interrupt('TIMEOUT', '上报请求超时'),
+      Number.isFinite(timeout) ? Math.max(0, timeout) : 5000,
+    );
+    try {
+      externalSignal?.addEventListener('abort', onAbort, { once: true });
+    } catch {
+      interrupt('ABORTED', '上报请求取消监听失败');
+    }
+  });
+  const uploadTask = upload().catch((cause: unknown): FlushResult => ({
+    success: false,
+    sent: state.sent,
+    error: toTrackerError('NETWORK_ERROR', '队列刷新失败', cause),
+  }));
+  const promise = Promise.race([uploadTask, interruptTask]);
+  void promise.then(() => {
+    if (timer !== undefined) clearTimeout(timer);
+    if (!onAbort) return;
+    controller.signal.removeEventListener('abort', onAbort);
+    try {
+      externalSignal?.removeEventListener('abort', onAbort);
+    } catch {
+      // 受限宿主的 Signal 清理失败不影响已经确定的结果。
+    }
+  });
+  return promise;
 }
 
 type StorageReadResult =
@@ -1083,21 +1257,6 @@ function dedupeEvents(events: readonly ReportEvent[]): ReportEvent[] {
     const event = events[index];
     if (!event || seen.has(event.event_id)) continue;
     seen.add(event.event_id);
-    result.push(event);
-  }
-  return result.reverse();
-}
-
-/** 优先保留最新事件，使持久化快照始终小于 2 MiB；时间复杂度 O(n)。 */
-function fitPersistenceLimit(events: readonly ReportEvent[], envelopeBytes: number): ReportEvent[] {
-  const result: ReportEvent[] = [];
-  let bytes = envelopeBytes;
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index];
-    if (!event) continue;
-    const next = jsonByteLength(event) + (result.length > 0 ? 1 : 0);
-    if (bytes + next > MAX_PERSISTED_BYTES) break;
-    bytes += next;
     result.push(event);
   }
   return result.reverse();

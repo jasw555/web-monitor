@@ -58,6 +58,12 @@ export interface TrackerConfig {
   readonly persistQueue?: boolean;
 }
 
+/** 关闭选项；flush=false 停止采集并丢弃当前实例的待发送和离线队列。 */
+export interface CloseOptions {
+  readonly timeout?: number;
+  readonly flush?: boolean;
+}
+
 /**
  * 插件或业务调用 `report` 时使用的事件输入。
  *

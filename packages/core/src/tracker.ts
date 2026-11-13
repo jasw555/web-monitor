@@ -7,6 +7,7 @@ import { QueueManager, type QueueCheckpoint } from './queue';
 import { getStorage } from './storage';
 import { sendBatch } from './transport';
 import type {
+  CloseOptions,
   EnvironmentInfo,
   EventInput,
   FlushResult,
@@ -56,6 +57,8 @@ export class Tracker {
   private closed = false;
   private sampledIn = false;
   private closePromise: Promise<void> | null = null;
+  private discardOnClose = false;
+  private finishClosing: (() => void) | undefined;
 
   /**
    * 初始化实例并安装已注册插件。
@@ -406,11 +409,20 @@ export class Tracker {
   }
 
   /**
-   * 关闭实例：禁止新事件、尝试完成最后一次刷新，然后移除所有插件监听器。
-   * 多次调用会复用第一次关闭操作的 Promise。
+   * 正常关闭提交插件最终指标；flush=false 禁止最终上报并删除当前实例缓存。
+   * 数字参数兼容原有超时用法；重复关闭复用 Promise，撤回可升级正在进行的正常关闭。
    */
-  close(timeout = 5000): Promise<void> {
-    if (this.closePromise) return this.closePromise;
+  close(options: number | CloseOptions = 5000): Promise<void> {
+    const timeout = typeof options === 'number' ? options : (options.timeout ?? 5000);
+    if (typeof options !== 'number' && options.flush === false) {
+      this.discardOnClose = true;
+      this.closed = true;
+      this.clear(false);
+    }
+    if (this.closePromise) {
+      if (this.discardOnClose) this.finishClosing?.();
+      return this.closePromise;
+    }
 
     let resolveClose: (() => void) | undefined;
     this.closePromise = new Promise<void>((resolve) => {
@@ -425,6 +437,30 @@ export class Tracker {
     const queueManager = this.queueManager;
     this.closed = true;
 
+    let finished = false;
+    const finish = (): void => {
+      if (finished) return;
+      finished = true;
+      this.cleanup();
+      try {
+        if (this.discardOnClose) queueManager?.clear(false);
+        queueManager?.dispose();
+      } catch {
+        // 一项释放失败时仍结束关闭，不让宿主的存储或取消异常阻塞调用方。
+      }
+      this.initialized = false;
+      this.initializing = false;
+      this.queueManager = null;
+      this.releaseReferences();
+      this.finishClosing = undefined;
+      resolveClose?.();
+    };
+    this.finishClosing = finish;
+    if (this.discardOnClose) {
+      finish();
+      return this.closePromise;
+    }
+
     let finalFlush: Promise<FlushResult>;
     try {
       finalFlush = queueManager
@@ -438,22 +474,7 @@ export class Tracker {
       });
     }
 
-    void finalFlush
-      .catch(() => undefined)
-      .finally(() => {
-        // 防御插件在 close 的同步 cleanup 中重入注册资源；正常路径下这里为空操作。
-        this.cleanup();
-        try {
-          queueManager?.dispose();
-        } catch {
-          // 清理某一项失败时，仍把 Tracker 标记为已释放。
-        }
-        this.initialized = false;
-        this.initializing = false;
-        this.queueManager = null;
-        this.releaseReferences();
-        resolveClose?.();
-      });
+    void finalFlush.catch(() => undefined).finally(finish);
     return this.closePromise;
   }
 

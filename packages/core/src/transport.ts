@@ -1,3 +1,4 @@
+import { markInternalAbort, registerInternalRequest } from '@jasw/tracker-sdk-utils';
 import { err, isAbortError, ok, toTrackerError, type TrackerError } from './errors';
 import type { ReportEvent, Result } from './types';
 
@@ -14,7 +15,6 @@ export interface TransportOptions {
  *
  * hidden 路径中 Beacon 返回 false/不可用才使用 fetch；普通路径只有 fetch API 不存在
  * 时才尝试 Beacon。一旦 fetch 已发起，失败不会再补发 Beacon，以免取消失效或重复上报。
- * 时间复杂度：O(n)，n 为批次内事件数量；网络耗时不计入 CPU 复杂度。
  */
 export async function sendBatch(
   options: TransportOptions,
@@ -46,14 +46,22 @@ export async function sendBatch(
     return err(toTrackerError('UNSUPPORTED_TRANSPORT', '当前环境不支持 Beacon 或 fetch'));
   }
 
+  const releaseInternalRequest = registerInternalRequest(options.reportUrl);
+  const onAbort = (): void => {
+    markInternalAbort(signal.reason);
+    releaseInternalRequest();
+  };
   try {
-    const response = await fetchFunction(options.reportUrl, {
+    signal.addEventListener('abort', onAbort, { once: true });
+    const requestOptions: RequestInit & { [key: symbol]: boolean } = {
       method: 'POST',
       body,
       headers: { 'content-type': 'application/json' },
       keepalive: true,
       signal,
-    });
+      [Symbol.for('jasw.tracker.internal-request')]: true,
+    };
+    const response = await fetchFunction(options.reportUrl, requestOptions);
     if (!response.ok) {
       return err(toTrackerError('NETWORK_ERROR', `上报接口返回 HTTP ${response.status}`));
     }
@@ -63,6 +71,9 @@ export async function sendBatch(
       return err(toTrackerError('ABORTED', '上报请求已取消', cause));
     }
     return err(toTrackerError('NETWORK_ERROR', '上报请求失败', cause));
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    releaseInternalRequest();
   }
 }
 

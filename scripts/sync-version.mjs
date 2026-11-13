@@ -11,6 +11,7 @@ const packagePaths = [
   'packages/core/package.json',
   'packages/plugin-error/package.json',
   'packages/plugin-performance/package.json',
+  'packages/plugin-network/package.json',
   'packages/plugin-action/package.json',
   'packages/plugin-pv/package.json',
   'packages/utils/package.json',

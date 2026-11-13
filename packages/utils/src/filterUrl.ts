@@ -1,4 +1,5 @@
 const SENSITIVE_QUERY_KEY = /password|token|secret|authorization|api[_-]?key/i;
+const URL_PARAMETER = /([?&#])([^?&#=\s]+)=([^&#\s)\]}]+)/gi;
 
 /**
  * 对 URL 查询参数中的敏感字段进行脱敏。
@@ -7,13 +8,13 @@ const SENSITIVE_QUERY_KEY = /password|token|secret|authorization|api[_-]?key/i;
  * 以及 OAuth 常见的 fragment 参数。保留路由路径和普通参数用于定位；URL API 失败
  * 时使用字符串级 fallback。时间复杂度 O(p)，p 为参数数量。
  */
-export function filterUrl(input: string): string {
+export function filterUrl(input: string, base?: string): string {
   if (input.length === 0) {
     return input;
   }
 
   try {
-    const parsed = new URL(input);
+    const parsed = new URL(input, base);
     for (const [key] of parsed.searchParams) {
       if (SENSITIVE_QUERY_KEY.test(key)) {
         parsed.searchParams.set(key, '[REDACTED]');
@@ -24,6 +25,15 @@ export function filterUrl(input: string): string {
   } catch {
     return fallbackFilter(input);
   }
+}
+
+/** 错误消息/堆栈保留非 URL 文本，只替换其中敏感参数的值。 */
+export function redactUrlText(input: string): string {
+  return input.replace(URL_PARAMETER, (parameter, prefix: string, encodedKey: string) =>
+    SENSITIVE_QUERY_KEY.test(decodeURIComponentSafe(encodedKey))
+      ? `${prefix}${encodedKey}=[REDACTED]`
+      : parameter,
+  );
 }
 
 function fallbackFilter(input: string): string {

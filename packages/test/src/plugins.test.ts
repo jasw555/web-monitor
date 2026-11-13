@@ -75,12 +75,14 @@ describe('ErrorPlugin', () => {
     const error = new Error('boom');
     error.stack = 'at https://example.test/#/callback?client_secret=stack-secret';
 
-    window.onerror?.(
-      'boom',
-      'https://example.test/app.js?refresh_token=source-secret',
-      3,
-      4,
-      error,
+    window.dispatchEvent(
+      new ErrorEvent('error', {
+        message: 'boom',
+        filename: 'https://example.test/app.js?refresh_token=source-secret',
+        lineno: 3,
+        colno: 4,
+        error,
+      }),
     );
     const rejection = new Event('unhandledrejection');
     Object.defineProperty(rejection, 'reason', {
@@ -93,7 +95,6 @@ describe('ErrorPlugin', () => {
     expect(JSON.stringify(events)).not.toContain('source-secret');
     expect(JSON.stringify(events)).not.toContain('stack-secret');
     expect(JSON.stringify(events)).not.toContain('reason-secret');
-    expect(previous).toHaveBeenCalledOnce();
     if (typeof cleanup === 'function') cleanup();
     expect(window.onerror).toBe(previous);
   });
@@ -125,9 +126,23 @@ describe('ErrorPlugin', () => {
     const cleanupFirst = plugin.apply(contextFor(firstEvents));
     const cleanupSecond = plugin.apply(contextFor(secondEvents));
 
-    window.onerror?.('first', 'https://example.test/a.js', 1, 1);
+    window.dispatchEvent(
+      new ErrorEvent('error', {
+        message: 'first',
+        filename: 'https://example.test/a.js',
+        lineno: 1,
+        colno: 1,
+      }),
+    );
     if (typeof cleanupFirst === 'function') cleanupFirst();
-    window.onerror?.('second', 'https://example.test/b.js', 2, 2);
+    window.dispatchEvent(
+      new ErrorEvent('error', {
+        message: 'second',
+        filename: 'https://example.test/b.js',
+        lineno: 2,
+        colno: 2,
+      }),
+    );
     expect(firstEvents).toHaveLength(1);
     expect(secondEvents).toHaveLength(2);
 
@@ -146,18 +161,12 @@ describe('ErrorPlugin', () => {
     if (typeof cleanup === 'function') cleanup();
   });
 
-  it('脚本 ErrorEvent 只上报一次，异常宿主回调与 report 不会逃逸', () => {
-    const previous = vi.fn(() => {
-      throw new Error('previous handler failed');
-    });
+  it('脚本 ErrorEvent 只上报一次，report 异常不改变宿主 handler', () => {
+    const previous = vi.fn(() => false);
     window.onerror = previous;
     const cleanup = new ErrorPlugin().apply(contextWithThrowingReport());
-    const result = window.onerror?.('boom', undefined, undefined, undefined, {
-      name: 'CustomError',
-    } as Error);
-    expect(result).toBe(false);
-    expect(previous).toHaveBeenCalledOnce();
     expect(() => window.dispatchEvent(new ErrorEvent('error', { message: 'boom' }))).not.toThrow();
+    expect(window.onerror).toBe(previous);
     if (typeof cleanup === 'function') cleanup();
   });
 
@@ -170,7 +179,7 @@ describe('ErrorPlugin', () => {
     const cleanupSecond = new ErrorPlugin().apply(contextFor(secondEvents));
 
     if (typeof cleanupSecond === 'function') cleanupSecond();
-    window.onerror?.('active', undefined, undefined, undefined, undefined);
+    window.dispatchEvent(new ErrorEvent('error', { message: 'active' }));
     expect(firstEvents).toHaveLength(1);
     expect(secondEvents).toHaveLength(0);
 
@@ -486,9 +495,13 @@ describe('PerformancePlugin', () => {
     cleanup?.();
   });
 
-  it('bfcache 恢复后开启新指标周期，同时按 startTime 跳过旧 entry', () => {
+  it('bfcache 恢复用双帧耗时开启新指标周期，不等待新的 LCP entry', () => {
     const events: EventInput[] = [];
-    vi.stubGlobal('performance', { getEntriesByType: () => [], now: () => 0 });
+    vi.stubGlobal('performance', { getEntriesByType: () => [], now: () => 140 });
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback): number => {
+      callback(140);
+      return 1;
+    });
     const observer = installPerformanceObserverMock();
     const cleanup = new PerformancePlugin().apply(contextFor(events));
 
@@ -497,7 +510,9 @@ describe('PerformancePlugin', () => {
       { startTime: 30, value: 0.1, hadRecentInput: false } as unknown as PerformanceEntry,
     ]);
     window.dispatchEvent(new Event('pagehide'));
-    window.dispatchEvent(persistedPageShow());
+    const restored = persistedPageShow();
+    Object.defineProperty(restored, 'timeStamp', { value: 100 });
+    window.dispatchEvent(restored);
     observer.emit('largest-contentful-paint', [
       { startTime: 20, duration: 1 } as PerformanceEntry,
       { startTime: 120, duration: 1 } as PerformanceEntry,
@@ -512,7 +527,7 @@ describe('PerformancePlugin', () => {
     const clsEvents = events.filter((event) => event.payload?.metric === 'cls');
     expect(lcpEvents).toHaveLength(2);
     expect(lcpEvents[1]?.payload).toMatchObject({
-      value: 120,
+      value: 40,
       navigation_type: 'bfcache_restore',
     });
     expect(clsEvents).toHaveLength(2);
@@ -564,7 +579,9 @@ describe('PerformancePlugin', () => {
 
     const descriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
-    window.document.dispatchEvent(new Event('visibilitychange'));
+    const hidden = new Event('visibilitychange');
+    Object.defineProperty(hidden, 'timeStamp', { value: 200 });
+    window.document.dispatchEvent(hidden);
     if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor);
     else Reflect.deleteProperty(document, 'visibilityState');
 

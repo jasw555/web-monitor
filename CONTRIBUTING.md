@@ -22,11 +22,13 @@ pnpm package:lint
 ## 目录约定
 
 - `packages/core`：Tracker、协议、队列、上下文与传输；
-- `packages/plugin-*`：四个独立插件 workspace；
+- `packages/plugin-*`：错误、性能、行为、PV、网络五个独立插件 workspace；
 - `packages/utils`：无副作用纯工具函数与安全存储访问封装；
 - `packages/test`：happy-dom 单元测试与跨包兼容测试。
 
-运行时禁止新增第三方依赖。测试、构建和代码质量工具必须放在 devDependencies。
+SDK 运行时禁止新增第三方依赖。测试、构建和代码质量工具放在 devDependencies。
+
+监控后台、服务端、演示、共享接口与浏览器测试位于独立工程 `web-monitor-platform`。平台通过 SDK 安装包接入，不引用本仓库的源码路径；各工程独立安装、构建和验证。网络插件说明见 [网络监控接入](./docs/network.md)。
 
 ## 编码要求
 
@@ -91,7 +93,9 @@ PR 描述应包含：
 - 包体积变化（如涉及构建）；
 - 兼容性和隐私影响。
 
-core、utils 与四个内置插件全部纳入统一覆盖率统计，lines、functions、statements、branches 四项总体覆盖率均不得低于 90%。若修改协议、生命周期或插件行为，请同步更新 CHANGELOG 和 README。
+core、utils 与五个内置插件全部纳入统一覆盖率统计，lines、functions、statements、branches 四项总体覆盖率均不得低于 90%。若修改协议、生命周期或插件行为，请同步更新 CHANGELOG 和 README。
+
+涉及浏览器 API 的修改还需运行 `pnpm test:browser`。首次运行用 `pnpm exec playwright install chromium` 安装测试浏览器；也可设置 `PLAYWRIGHT_CHANNEL=chrome` 或 `msedge` 使用已安装的浏览器。测试只访问本地 fixture 与接收器，结果保存在 `.local/playwright`。CI 安装 Chromium 后执行同一套测试。
 
 ## 发布
 

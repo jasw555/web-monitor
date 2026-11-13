@@ -1,7 +1,9 @@
+import { filterUrl, observeHistory } from '@jasw/tracker-sdk-utils';
+
 /**
  * 记录首次页面浏览和单页应用路由变化。
  *
- * 只复制 core 的最小接口，保留零运行时依赖；URL 过滤规则在本文件内就地实现。
+ * 保留独立的页面浏览状态；History 包装和 URL 脱敏复用底层工具。
  */
 /** 传给 Tracker.report 的最小事件结构。 */
 export type JsonPrimitive = string | number | boolean | null;
@@ -40,66 +42,14 @@ export interface PluginContext {
   ) => () => void;
 }
 
-/** 这里复制 core 的最小插件契约，保持子路径类型独立。 */
+/** 复制 core 的最小插件契约，使子路径类型声明保持独立。 */
 export interface TrackerPlugin {
   readonly name: string;
   apply(context: PluginContext): void | (() => void);
 }
 
-type HistoryMethodName = 'pushState' | 'replaceState';
-type HistoryMethod = (...args: never[]) => unknown;
-const HISTORY_NEXT = Symbol.for('jasw.tracker.history.next');
-const SENSITIVE_KEY = /password|token|secret|authorization|api[_-]?key/i;
-const URL_PARAMETER = /([?&#])([^?&#=\s]+)=([^&#\s]+)/gi;
-
-interface HistoryWrapper extends HistoryMethod {
-  [HISTORY_NEXT]?: HistoryMethod;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
-}
-
-/**
- * 对当前页面地址做最小脱敏。PV 包保持零运行时依赖，因此这里保留一份小实现；
- * 具体规则与 core/utils 一致，替换键名中包含敏感关键词的参数值。
- */
-function filterUrl(value: string): string {
-  try {
-    const parsed = new URL(value, window.location.href);
-    for (const [key] of parsed.searchParams) {
-      if (SENSITIVE_KEY.test(key)) {
-        parsed.searchParams.set(key, '[REDACTED]');
-      }
-    }
-    const queryIndex = parsed.hash.indexOf('?');
-    const hashQuery = queryIndex >= 0 ? parsed.hash.slice(queryIndex + 1) : parsed.hash.slice(1);
-    if (hashQuery.includes('=')) {
-      const params = new URLSearchParams(hashQuery);
-      for (const [key] of params) {
-        if (SENSITIVE_KEY.test(key)) params.set(key, '[REDACTED]');
-      }
-      parsed.hash =
-        queryIndex >= 0
-          ? `${parsed.hash.slice(0, queryIndex + 1)}${params.toString()}`
-          : `#${params.toString()}`;
-    }
-    return parsed.href;
-  } catch {
-    return redactUrlText(value);
-  }
-}
-
-function redactUrlText(value: string): string {
-  return value.replace(URL_PARAMETER, (parameter, prefix: string, encodedKey: string) => {
-    let key = encodedKey;
-    try {
-      key = decodeURIComponent(encodedKey);
-    } catch {
-      // 非法转义仍按原始键检查。
-    }
-    return SENSITIVE_KEY.test(key) ? `${prefix}${encodedKey}=%5BREDACTED%5D` : parameter;
-  });
 }
 
 function currentUrl(): string {
@@ -115,12 +65,12 @@ function safeReferrer(): string {
     return '';
   }
   const referrer = document.referrer;
-  return referrer.length > 0 ? filterUrl(referrer) : '';
+  return referrer.length > 0 ? filterUrl(referrer, window.location.href) : '';
 }
 
 /**
- * 将一次页面浏览交给 Tracker。插件不直接触碰传输层，失败时只放弃本次记录，
- * 不能让路由切换因为监控逻辑中断。
+ * 将页面浏览交给 Tracker。插件不直接触碰传输层，上报失败时忽略当前记录，
+ * 不影响路由切换。
  */
 function reportSafely(context: PluginContext, url: string, navigationType: string): void {
   try {
@@ -133,7 +83,7 @@ function reportSafely(context: PluginContext, url: string, navigationType: strin
       },
     });
   } catch {
-    // 这里只放弃当前 PV，不让监控异常打断路由。
+    // 上报失败时忽略当前 PV，不影响路由切换。
   }
 }
 
@@ -170,10 +120,7 @@ export class PVPlugin implements TrackerPlugin {
       record(navigationType);
     };
 
-    const restoreHistory = this.patchHistory(onRoute);
-    if (restoreHistory) {
-      cleanups.push(restoreHistory);
-    }
+    cleanups.push(observeHistory(onRoute));
 
     const onPopState: EventListener = () => onRoute('pop_state');
     const onHashChange: EventListener = () => onRoute('hash_change');
@@ -207,81 +154,6 @@ export class PVPlugin implements TrackerPlugin {
       lastUrl = '';
     };
   }
-
-  /**
-   * 在现有 History 包装链上增加一层，并在 cleanup 时只移除本插件自己的那一层。
-   * 这样不会覆盖路由库或其他监控插件后来安装的包装器；遍历包装链为 O(w)，w 为层数。
-   */
-  private patchHistory(onRoute: (navigationType: string) => void): (() => void) | null {
-    if (typeof history === 'undefined') {
-      return null;
-    }
-
-    const originals: Partial<Record<HistoryMethodName, HistoryMethod>> = {};
-    const wrappers: Partial<Record<HistoryMethodName, HistoryWrapper>> = {};
-    let active = true;
-
-    for (const methodName of ['pushState', 'replaceState'] as const) {
-      let original: HistoryMethod;
-      try {
-        original = history[methodName] as unknown as HistoryMethod;
-      } catch {
-        continue;
-      }
-      if (typeof original !== 'function') {
-        continue;
-      }
-
-      originals[methodName] = original;
-      const navigationType = methodName === 'pushState' ? 'push_state' : 'replace_state';
-      const wrapped = ((...args: never[]): void => {
-        const next = wrapped[HISTORY_NEXT] ?? original;
-        next.apply(history, args);
-        if (active) onRoute(navigationType);
-      }) as HistoryWrapper;
-      wrapped[HISTORY_NEXT] = original;
-      try {
-        history[methodName] = wrapped as unknown as History[typeof methodName];
-        wrappers[methodName] = wrapped;
-      } catch {
-        // History 方法不可写时，仍保留首次 PV、popstate 和 hashchange 采集。
-      }
-    }
-
-    return (): void => {
-      active = false;
-      for (const methodName of ['pushState', 'replaceState'] as const) {
-        const original = originals[methodName];
-        const wrapped = wrappers[methodName];
-        if (!original || !wrapped) continue;
-        let current: HistoryMethod;
-        try {
-          current = history[methodName] as unknown as HistoryMethod;
-        } catch {
-          continue;
-        }
-        if (current === wrapped) {
-          history[methodName] = (wrapped[HISTORY_NEXT] ?? original) as History[typeof methodName];
-          continue;
-        }
-        let node = asHistoryWrapper(current);
-        const visited = new Set<HistoryMethod>();
-        while (node && !visited.has(node)) {
-          visited.add(node);
-          const next = node[HISTORY_NEXT];
-          if (next === wrapped) {
-            node[HISTORY_NEXT] = wrapped[HISTORY_NEXT] ?? original;
-            break;
-          }
-          node = asHistoryWrapper(next);
-        }
-      }
-    };
-  }
-}
-
-function asHistoryWrapper(value: unknown): HistoryWrapper | null {
-  return typeof value === 'function' ? (value as HistoryWrapper) : null;
 }
 
 export default PVPlugin;

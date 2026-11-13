@@ -1,0 +1,20 @@
+{
+  "name": "@jasw/tracker-sdk-plugin-network",
+  "version": "0.1.2",
+  "private": true,
+  "type": "module",
+  "main": "../../dist/plugins/network/index.cjs",
+  "module": "../../dist/plugins/network/index.mjs",
+  "types": "../../dist/plugins/network/index.d.ts",
+  "sideEffects": false,
+  "dependencies": {
+    "@jasw/tracker-sdk-utils": "workspace:*"
+  },
+  "scripts": {
+    "build": "vite build --config ../../vite.config.ts && tsc -p tsconfig.build.json",
+    "lint": "eslint src",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  }
+}

@@ -133,6 +133,9 @@ export function createLibraryViteConfig(options: LibraryBuildOptions = {}): User
             return true;
           }
 
+          // 根发布包提供公共 utils 子路径；让消费者合并一次，避免每个插件内联副本。
+          if (id === '@jasw/tracker-sdk-utils') return true;
+
           if (id.startsWith('@jasw/tracker-sdk-')) {
             return false;
           }
@@ -147,6 +150,7 @@ export function createLibraryViteConfig(options: LibraryBuildOptions = {}): User
         },
         output: {
           exports: 'named',
+          paths: { '@jasw/tracker-sdk-utils': '@jasw/web-monitor/utils' },
           assetFileNames: 'assets/[name][extname]',
         },
       },

@@ -1,4 +1,6 @@
 /** 采集标准 Web Vitals 与 Navigation Timing。 */
+import { InpTracker } from './inp';
+
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonObject | readonly JsonValue[];
 export interface JsonObject {
@@ -49,6 +51,8 @@ interface VitalState {
   readonly seen: Map<string, Set<number>>;
   latestLcp: FinalMetricCandidate | null;
   lcpFinalized: boolean;
+  lcpSupported: boolean;
+  fcpSupported: boolean;
   clsSupported: boolean;
   clsLastReportedValue: number | null;
   clsSawEntry: boolean;
@@ -58,6 +62,10 @@ interface VitalState {
   clsMaxValue: number;
   clsMaxStartTime: number;
   navigationType: 'navigate' | 'bfcache_restore';
+  inp: InpTracker | null;
+  firstHiddenTime: number;
+  activationStart: number;
+  restoreTime: number;
 }
 
 const MAX_SEEN_PER_METRIC = 512;
@@ -114,7 +122,7 @@ function markSeen(state: VitalState, metric: string, startTime: number): void {
   entries.add(startTime);
 }
 
-function resetVitalsForBfcache(state: VitalState): void {
+function resetVitalsForBfcache(state: VitalState, startTime: number): void {
   state.latestLcp = null;
   state.lcpFinalized = false;
   state.clsLastReportedValue = null;
@@ -125,6 +133,21 @@ function resetVitalsForBfcache(state: VitalState): void {
   state.clsMaxValue = 0;
   state.clsMaxStartTime = 0;
   state.navigationType = 'bfcache_restore';
+  state.restoreTime = startTime;
+  state.firstHiddenTime = initialHiddenTime();
+  state.inp?.reset(startTime);
+}
+
+function initialHiddenTime(performanceObject?: Performance, activationStart = 0): number {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return 0;
+  try {
+    const hidden = performanceObject
+      ?.getEntriesByType('visibility-state')
+      .find((entry) => entry.name === 'hidden' && entry.startTime >= activationStart);
+    return hidden?.startTime ?? Number.POSITIVE_INFINITY;
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
 }
 
 function finalizeLcp(state: VitalState, context: PluginContext): void {
@@ -154,6 +177,15 @@ function finalizeVitals(state: VitalState, context: PluginContext): void {
   drainObservers(state);
   finalizeLcp(state, context);
   finalizeCls(state, context);
+  const inp = state.inp?.snapshot();
+  if (inp) {
+    reportMetric(context, 'inp', inp.value, {
+      start_time: inp.startTime,
+      interaction_count: inp.interactionCount,
+      navigation_type: state.navigationType,
+      is_final: true,
+    });
+  }
 }
 
 function drainObservers(state: VitalState): void {
@@ -169,7 +201,13 @@ function consumeClsEntry(state: VitalState, entry: PerformanceEntry): void {
   if (!isRecord(entry) || entry.hadRecentInput === true) return;
   const value = finiteNumber(entry.value);
   const startTime = finiteNumber(entry.startTime);
-  if (value === null || startTime === null || isSeen(state, 'cls', startTime)) return;
+  if (
+    value === null ||
+    startTime === null ||
+    startTime < state.restoreTime ||
+    isSeen(state, 'cls', startTime)
+  )
+    return;
   markSeen(state, 'cls', startTime);
 
   const continuesWindow =
@@ -194,11 +232,18 @@ function consumeClsEntry(state: VitalState, entry: PerformanceEntry): void {
 
 function consumeLcpEntry(state: VitalState, entry: PerformanceEntry): void {
   const startTime = finiteNumber(entry.startTime);
-  if (startTime === null || isSeen(state, 'lcp', startTime) || state.lcpFinalized) return;
+  if (
+    startTime === null ||
+    startTime >= state.firstHiddenTime ||
+    state.navigationType === 'bfcache_restore' ||
+    isSeen(state, 'lcp', startTime) ||
+    state.lcpFinalized
+  )
+    return;
   markSeen(state, 'lcp', startTime);
   if (!state.latestLcp || startTime >= state.latestLcp.startTime) {
     state.latestLcp = {
-      value: startTime,
+      value: Math.max(0, startTime - state.activationStart),
       startTime,
       duration: finiteNumber(entry.duration) ?? 0,
     };
@@ -215,8 +260,13 @@ function consumeImmediateMetric(
   if (startTime === null || isSeen(state, metric, startTime)) return;
   let value: number | null = null;
   if (metric === 'fcp') {
-    if (entry.name !== 'first-contentful-paint') return;
-    value = startTime;
+    if (
+      entry.name !== 'first-contentful-paint' ||
+      startTime >= state.firstHiddenTime ||
+      state.navigationType === 'bfcache_restore'
+    )
+      return;
+    value = Math.max(0, startTime - state.activationStart);
   } else if (isRecord(entry)) {
     value = nonNegativeDuration(entry.processingStart, entry.startTime);
   }
@@ -241,6 +291,7 @@ function installObserver(
   state: VitalState,
   entryType: string,
   callback: (entry: PerformanceEntry) => void,
+  durationThreshold?: number,
 ): boolean {
   let observer: PerformanceObserver;
   try {
@@ -256,7 +307,11 @@ function installObserver(
   }
 
   try {
-    observer.observe({ type: entryType, buffered: true });
+    observer.observe({
+      type: entryType,
+      buffered: true,
+      ...(durationThreshold === undefined ? {} : { durationThreshold }),
+    });
   } catch {
     try {
       observer.observe({ entryTypes: [entryType] });
@@ -286,12 +341,14 @@ function installObservers(state: VitalState, context: PluginContext): void {
   const supports = (type: string): boolean => !supported || supported.has(type);
 
   if (supports('paint')) {
-    installObserver(state, 'paint', (entry) =>
+    state.fcpSupported = installObserver(state, 'paint', (entry) =>
       consumeImmediateMetric(state, context, 'fcp', entry),
     );
   }
   if (supports('largest-contentful-paint')) {
-    installObserver(state, 'largest-contentful-paint', (entry) => consumeLcpEntry(state, entry));
+    state.lcpSupported = installObserver(state, 'largest-contentful-paint', (entry) =>
+      consumeLcpEntry(state, entry),
+    );
   }
   if (supports('layout-shift')) {
     state.clsSupported = installObserver(state, 'layout-shift', (entry) =>
@@ -299,9 +356,17 @@ function installObservers(state: VitalState, context: PluginContext): void {
     );
   }
   if (supports('first-input')) {
-    installObserver(state, 'first-input', (entry) =>
-      consumeImmediateMetric(state, context, 'fid', entry),
-    );
+    installObserver(state, 'first-input', (entry) => {
+      consumeImmediateMetric(state, context, 'fid', entry);
+      state.inp?.consume(entry);
+    });
+  }
+  if (state.inp?.isSupported() && supports('event')) {
+    if (!installObserver(state, 'event', (entry) => state.inp?.consume(entry), 16)) {
+      state.inp = null;
+    }
+  } else {
+    state.inp = null;
   }
 }
 
@@ -316,6 +381,8 @@ export class PerformancePlugin implements TrackerPlugin {
       seen: new Map(),
       latestLcp: null,
       lcpFinalized: false,
+      lcpSupported: false,
+      fcpSupported: false,
       clsSupported: false,
       clsLastReportedValue: null,
       clsSawEntry: false,
@@ -325,23 +392,81 @@ export class PerformancePlugin implements TrackerPlugin {
       clsMaxValue: 0,
       clsMaxStartTime: 0,
       navigationType: 'navigate',
+      inp: null,
+      firstHiddenTime: initialHiddenTime(),
+      activationStart: 0,
+      restoreTime: 0,
     };
     const cleanups: Array<() => void> = [];
+    const frames = new Set<number>();
     const performanceObject = typeof performance === 'undefined' ? null : performance;
-
-    if (performanceObject) {
+    let cleaned = false;
+    let started = false;
+    const startCollection = (): void => {
+      if (!performanceObject || started || cleaned) return;
+      started = true;
+      try {
+        const navigation = performanceObject.getEntriesByType('navigation')[0];
+        if (navigation && 'activationStart' in navigation) {
+          state.activationStart = finiteNumber(navigation.activationStart) ?? 0;
+        }
+      } catch {
+        // 缺少导航记录时沿用文档时间原点。
+      }
+      state.firstHiddenTime = initialHiddenTime(performanceObject, state.activationStart);
+      state.inp = new InpTracker(performanceObject);
       this.collectNavigationTiming(performanceObject, context, state);
       installObservers(state, context);
-    }
+    };
+    if (
+      typeof document !== 'undefined' &&
+      'prerendering' in document &&
+      document.prerendering === true
+    ) {
+      try {
+        cleanups.push(context.addListener(document, 'prerenderingchange', startCollection));
+      } catch {
+        // 无法感知预渲染激活时跳过采集，不上报相对错误时间原点的指标。
+      }
+    } else startCollection();
 
     if (typeof window !== 'undefined') {
       const onPageShow: EventListener = (event) => {
-        if (isRecord(event) && event.persisted === true) resetVitalsForBfcache(state);
+        if (isRecord(event) && event.persisted === true) {
+          resetVitalsForBfcache(state, event.timeStamp);
+          // bfcache 恢复周期不依赖新的 FCP/LCP entry，以恢复时间和后续双帧结果生成指标。
+          if (typeof requestAnimationFrame === 'function' && performanceObject) {
+            const restoreTime = state.restoreTime;
+            const afterFrame = (callback: () => void): void => {
+              let handle = 0;
+              handle = requestAnimationFrame(() => {
+                frames.delete(handle);
+                if (!cleaned) callback();
+              });
+              frames.add(handle);
+            };
+            afterFrame(() =>
+              afterFrame(() => {
+                if (restoreTime !== state.restoreTime || Number.isFinite(state.firstHiddenTime))
+                  return;
+                const value = Math.max(0, performanceObject.now() - restoreTime);
+                if (state.fcpSupported) {
+                  reportMetric(context, 'fcp', value, { navigation_type: 'bfcache_restore' });
+                }
+                if (state.lcpSupported) {
+                  state.latestLcp = { value, startTime: restoreTime, duration: 0 };
+                  finalizeLcp(state, context);
+                }
+              }),
+            );
+          }
+        }
         if (performanceObject) this.collectNavigationTiming(performanceObject, context, state);
       };
       const onPageHide: EventListener = () => finalizeVitals(state, context);
-      const onVisibilityChange: EventListener = () => {
+      const onVisibilityChange: EventListener = (event) => {
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          state.firstHiddenTime = Math.min(state.firstHiddenTime, event.timeStamp);
           finalizeVitals(state, context);
         }
       };
@@ -353,7 +478,8 @@ export class PerformancePlugin implements TrackerPlugin {
           return;
         }
         drainObservers(state);
-        finalizeLcp(state, context);
+        // 恢复周期的 LCP 由双帧绘制决定，首帧前的交互不能冻结尚未产生的候选。
+        if (state.navigationType !== 'bfcache_restore') finalizeLcp(state, context);
       };
 
       for (const [target, type, listener, options] of [
@@ -371,10 +497,19 @@ export class PerformancePlugin implements TrackerPlugin {
       }
     }
 
-    let cleaned = false;
     return (): void => {
       if (cleaned) return;
       cleaned = true;
+      if (typeof cancelAnimationFrame === 'function') {
+        for (const handle of frames) {
+          try {
+            cancelAnimationFrame(handle);
+          } catch {
+            // 仍继续断开 Observer 和监听器。
+          }
+        }
+      }
+      frames.clear();
       // Tracker.close 会先执行插件 cleanup，再进行最后一次 flush；此处先 drain
       // Observer 并提交最终 LCP/CLS，避免可见页主动关闭实例时丢失指标。
       finalizeVitals(state, context);

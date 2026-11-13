@@ -1,3 +1,5 @@
+import { filterUrl, observeHistory } from '@jasw/tracker-sdk-utils';
+
 /**
  * 采集低敏感度的点击和路由动作。
  *
@@ -40,24 +42,13 @@ export interface PluginContext {
   ) => () => void;
 }
 
-/** 这里复制 core 的最小插件契约，保持子路径类型独立。 */
+/** 复制 core 的最小插件契约，使子路径类型声明保持独立。 */
 export interface TrackerPlugin {
   readonly name: string;
   apply(context: PluginContext): void | (() => void);
 }
 
-type HistoryAction = 'push_state' | 'replace_state';
-
-type HistoryMethodName = 'pushState' | 'replaceState';
-type HistoryMethod = (...args: never[]) => unknown;
-const HISTORY_NEXT = Symbol.for('jasw.tracker.history.next');
-const SENSITIVE_KEY = /password|token|secret|authorization|api[_-]?key/i;
-const URL_PARAMETER = /([?&#])([^?&#=\s]+)=([^&#\s]+)/gi;
 const SAFE_MONITOR_ID = /^[A-Za-z][A-Za-z0-9:_-]{0,63}$/;
-
-interface HistoryWrapper extends HistoryMethod {
-  [HISTORY_NEXT]?: HistoryMethod;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -75,48 +66,6 @@ function safeString(value: unknown): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-/**
- * 对路由 URL 做最小脱敏。插件包保持独立，因此这里保留一份很小的实现，避免
- * 为按需引入 ActionPlugin 的应用增加 core 运行时依赖。参数数量为 q 时为 O(q)。
- */
-function filterUrl(value: string): string {
-  try {
-    const parsed = new URL(value, window.location.href);
-    for (const [key] of parsed.searchParams) {
-      if (SENSITIVE_KEY.test(key)) {
-        parsed.searchParams.set(key, '[REDACTED]');
-      }
-    }
-    const queryIndex = parsed.hash.indexOf('?');
-    const hashQuery = queryIndex >= 0 ? parsed.hash.slice(queryIndex + 1) : parsed.hash.slice(1);
-    if (hashQuery.includes('=')) {
-      const params = new URLSearchParams(hashQuery);
-      for (const [key] of params) {
-        if (SENSITIVE_KEY.test(key)) params.set(key, '[REDACTED]');
-      }
-      parsed.hash =
-        queryIndex >= 0
-          ? `${parsed.hash.slice(0, queryIndex + 1)}${params.toString()}`
-          : `#${params.toString()}`;
-    }
-    return parsed.href;
-  } catch {
-    return redactUrlText(value);
-  }
-}
-
-function redactUrlText(value: string): string {
-  return value.replace(URL_PARAMETER, (parameter, prefix: string, encodedKey: string) => {
-    let key = encodedKey;
-    try {
-      key = decodeURIComponent(encodedKey);
-    } catch {
-      // 非法转义仍按原始键检查。
-    }
-    return SENSITIVE_KEY.test(key) ? `${prefix}${encodedKey}=%5BREDACTED%5D` : parameter;
-  });
 }
 
 function currentUrl(): string {
@@ -150,13 +99,12 @@ function hasAttribute(target: Record<string, unknown>, name: string): boolean {
   }
 }
 
-function elementDetails(target: EventTarget | null): JsonObject | null {
+function elementDetails(target: EventTarget | null): JsonObject {
   let current: unknown = target;
   let depth = 0;
   let details: JsonObject | null = null;
   while (current && depth < 6) {
     if (isRecord(current)) {
-      if (hasAttribute(current, 'data-monitor-ignore')) return null;
       const tagName = safeString(current.tagName);
       if (tagName && !details) {
         const monitorId = readAttribute(current, 'data-monitor-id');
@@ -174,11 +122,27 @@ function elementDetails(target: EventTarget | null): JsonObject | null {
   return details ?? {};
 }
 
+/** 忽略范围不受摘要遍历深度限制，并检查 Shadow DOM 的真实事件路径。 */
+function isIgnored(event: Event): boolean {
+  const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+  if (path.some((node) => isRecord(node) && hasAttribute(node, 'data-monitor-ignore'))) {
+    return true;
+  }
+  let current: unknown = event.target;
+  const visited = new Set<unknown>();
+  while (isRecord(current) && !visited.has(current)) {
+    visited.add(current);
+    if (hasAttribute(current, 'data-monitor-ignore')) return true;
+    current = current.parentElement;
+  }
+  return false;
+}
+
 function reportSafely(context: PluginContext, payload: JsonObject): void {
   try {
     context.report({ event_type: 'action', payload });
   } catch {
-    // 点击本身已经发生，监控失败时直接放弃这条动作记录。
+    // 上报失败时忽略当前动作事件，不影响已完成的点击。
   }
 }
 
@@ -201,17 +165,16 @@ export class ActionPlugin implements TrackerPlugin {
     let active = true;
     const onClick: EventListener = (event) => {
       try {
-        if (!active) return;
+        if (!active || isIgnored(event)) return;
         const click = event as MouseEvent;
         const details = elementDetails(click.target);
-        if (details === null) return;
         reportSafely(context, {
           action_type: 'click',
           route_url: currentUrl(),
           ...details,
         });
       } catch {
-        // 目标节点结构不完整时跳过本次点击。
+        // 目标节点结构不完整时忽略当前点击。
       }
     };
 
@@ -221,10 +184,15 @@ export class ActionPlugin implements TrackerPlugin {
       // 没有 click 事件能力时，仍尝试保留 History 采集。
     }
 
-    const restoreHistory = this.patchHistory(context);
-    if (restoreHistory) {
-      cleanups.push(restoreHistory);
-    }
+    cleanups.push(
+      observeHistory((navigationType) => {
+        reportSafely(context, {
+          action_type: 'navigation',
+          navigation_type: navigationType,
+          route_url: currentUrl(),
+        });
+      }),
+    );
 
     const onPopState: EventListener = () => {
       if (!active) return;
@@ -263,86 +231,6 @@ export class ActionPlugin implements TrackerPlugin {
       }
     };
   }
-
-  /**
-   * 在已有 History 包装链上插入一层。cleanup 只移除本插件的节点，避免覆盖路由库
-   * 或其他监控插件后来安装的包装器。
-   */
-  private patchHistory(context: PluginContext): (() => void) | null {
-    if (typeof history === 'undefined') {
-      return null;
-    }
-
-    const originals: Partial<Record<HistoryMethodName, HistoryMethod>> = {};
-    const wrappers: Partial<Record<HistoryMethodName, HistoryWrapper>> = {};
-    let active = true;
-
-    for (const methodName of ['pushState', 'replaceState'] as const) {
-      let original: HistoryMethod;
-      try {
-        original = history[methodName] as unknown as HistoryMethod;
-      } catch {
-        continue;
-      }
-      if (typeof original !== 'function') {
-        continue;
-      }
-
-      originals[methodName] = original;
-      const action: HistoryAction = methodName === 'pushState' ? 'push_state' : 'replace_state';
-      const wrapped = ((...args: never[]): void => {
-        const next = wrapped[HISTORY_NEXT] ?? original;
-        next.apply(history, args);
-        if (!active) return;
-        reportSafely(context, {
-          action_type: 'navigation',
-          navigation_type: action,
-          route_url: currentUrl(),
-        });
-      }) as HistoryWrapper;
-      wrapped[HISTORY_NEXT] = original;
-      try {
-        history[methodName] = wrapped as unknown as History[typeof methodName];
-        wrappers[methodName] = wrapped;
-      } catch {
-        // History 方法不可写时只跳过 push/replace 采集。
-      }
-    }
-
-    return (): void => {
-      active = false;
-      for (const methodName of ['pushState', 'replaceState'] as const) {
-        const original = originals[methodName];
-        const wrapped = wrappers[methodName];
-        if (!original || !wrapped) continue;
-        let current: HistoryMethod;
-        try {
-          current = history[methodName] as unknown as HistoryMethod;
-        } catch {
-          continue;
-        }
-        if (current === wrapped) {
-          history[methodName] = (wrapped[HISTORY_NEXT] ?? original) as History[typeof methodName];
-          continue;
-        }
-        let node = asHistoryWrapper(current);
-        const visited = new Set<HistoryMethod>();
-        while (node && !visited.has(node)) {
-          visited.add(node);
-          const next = node[HISTORY_NEXT];
-          if (next === wrapped) {
-            node[HISTORY_NEXT] = wrapped[HISTORY_NEXT] ?? original;
-            break;
-          }
-          node = asHistoryWrapper(next);
-        }
-      }
-    };
-  }
-}
-
-function asHistoryWrapper(value: unknown): HistoryWrapper | null {
-  return typeof value === 'function' ? (value as HistoryWrapper) : null;
 }
 
 export default ActionPlugin;

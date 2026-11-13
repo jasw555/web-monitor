@@ -11,7 +11,7 @@ const rootPackage = JSON.parse(
 
 /**
  * 根级 Vitest 配置，供 workspace 包复用。
- * core、utils 和四个插件全部纳入统计。除全局门槛外，core 另设独立门槛，避免插件
+ * core、utils 和五个插件全部纳入统计。除全局门槛外，core 另设独立门槛，避免插件
  * 的高覆盖率掩盖队列、生命周期和传输等核心逻辑的回归。
  */
 export default defineConfig({

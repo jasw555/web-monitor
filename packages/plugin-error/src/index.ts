@@ -1,7 +1,9 @@
+import { filterUrl, redactUrlText } from '@jasw/tracker-sdk-utils';
+
 /**
  * 把浏览器的全局错误转换成 Tracker 事件。
  *
- * 插件只复制 core 的最小契约，因此按子路径引入时不会携带 core 运行时代码。
+ * 子路径仅声明所需的最小插件契约，避免引入 core 运行时代码。
  */
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonObject | readonly JsonValue[];
@@ -55,17 +57,12 @@ interface ErrorSubscriber {
 interface ErrorDispatcherState {
   readonly subscribers: Set<ErrorSubscriber>;
   readonly seenResources: Set<string>;
-  readonly previousOnError: OnErrorEventHandler;
-  readonly onError: OnErrorEventHandler;
-  readonly onResourceError: EventListener;
+  readonly onError: EventListener;
   readonly onUnhandledRejection: EventListener;
 }
 
 const DISPATCHERS = new WeakMap<Window, ErrorDispatcherState>();
 const MAX_SEEN_RESOURCES = 256;
-const SENSITIVE_KEY = /password|token|secret|authorization|api[_-]?key/i;
-const URL_PARAMETER = /([?&#])([^?&#=\s]+)=([^&#\s)\]}]+)/gi;
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -85,49 +82,8 @@ function safeString(value: unknown): string | undefined {
   }
 }
 
-/** 对 URL 的 search 与 hash query 同时脱敏。参数数量为 q 时，时间复杂度 O(q)。 */
 function filterSourceUrl(value: string): string {
-  try {
-    const parsed = new URL(value, window.location.href);
-    redactSearchParams(parsed.searchParams);
-    parsed.hash = redactHash(parsed.hash);
-    return parsed.toString();
-  } catch {
-    return redactSensitiveText(value);
-  }
-}
-
-function redactSearchParams(params: URLSearchParams): void {
-  for (const [key] of params) {
-    if (SENSITIVE_KEY.test(key)) params.set(key, '[REDACTED]');
-  }
-}
-
-function redactHash(hash: string): string {
-  if (!hash) return hash;
-  const queryIndex = hash.indexOf('?');
-  if (queryIndex >= 0) {
-    const params = new URLSearchParams(hash.slice(queryIndex + 1));
-    redactSearchParams(params);
-    return `${hash.slice(0, queryIndex + 1)}${params.toString()}`;
-  }
-  const raw = hash.slice(1);
-  if (!raw.includes('=')) return hash;
-  const params = new URLSearchParams(raw);
-  redactSearchParams(params);
-  return `#${params.toString()}`;
-}
-
-function redactSensitiveText(value: string): string {
-  return value.replace(URL_PARAMETER, (parameter, prefix: string, encodedKey: string) => {
-    let key = encodedKey;
-    try {
-      key = decodeURIComponent(encodedKey);
-    } catch {
-      // 非法转义仍按原始键检查，不让脱敏逻辑影响错误采集。
-    }
-    return SENSITIVE_KEY.test(key) ? `${prefix}${encodedKey}=[REDACTED]` : parameter;
-  });
+  return filterUrl(value, window.location.href);
 }
 
 /** 将 Error、字符串或任意 rejection reason 归一为可序列化字段。 */
@@ -139,13 +95,13 @@ function errorPayload(value: unknown): JsonObject {
     const message = safeString(error.message);
     const stack = safeString(error.stack);
     if (name) payload.name = name;
-    if (message) payload.message = redactSensitiveText(message);
-    if (stack) payload.stack = redactSensitiveText(stack);
+    if (message) payload.message = redactUrlText(message);
+    if (stack) payload.stack = redactUrlText(stack);
     return Object.keys(payload).length > 0 ? payload : { message: '[unknown error]' };
   }
 
   const message = safeString(value);
-  return message ? { message: redactSensitiveText(message) } : { message: '[unknown error]' };
+  return message ? { message: redactUrlText(message) } : { message: '[unknown error]' };
 }
 
 function reportSafely(context: PluginContext, payload: JsonObject): void {
@@ -190,37 +146,22 @@ function ensureDispatcher(targetWindow: Window): ErrorDispatcherState {
 
   const subscribers = new Set<ErrorSubscriber>();
   const seenResources = new Set<string>();
-  const previousOnError = targetWindow.onerror;
   const dispatch = (payload: JsonObject): void => {
-    const current = DISPATCHERS.get(targetWindow);
-    if (current) broadcast(current, payload);
+    if (DISPATCHERS.get(targetWindow) === state) broadcast(state, payload);
   };
 
-  const onError: OnErrorEventHandler = (message, source, line, column, error) => {
-    try {
-      const payload = errorPayload(error ?? message);
-      const sourceText = safeString(source);
-      if (sourceText) payload.source = filterSourceUrl(sourceText);
-      if (typeof line === 'number') payload.line_number = line;
-      if (typeof column === 'number') payload.column_number = column;
-      dispatch(payload);
-    } catch {
-      // 保持宿主原有 onerror 调用链。
-    }
-
-    if (typeof previousOnError === 'function') {
-      try {
-        return previousOnError.call(targetWindow, message, source, line, column, error);
-      } catch {
-        return false;
-      }
-    }
-    return false;
-  };
-
-  const onResourceError: EventListener = (event) => {
+  const onError: EventListener = (event) => {
     try {
       const eventTarget: unknown = event.target;
+      if (isRecord(event) && typeof event.message === 'string') {
+        const payload = errorPayload(event.error ?? event.message);
+        const source = safeString(event.filename);
+        if (source) payload.source = filterSourceUrl(source);
+        if (typeof event.lineno === 'number') payload.line_number = event.lineno;
+        if (typeof event.colno === 'number') payload.column_number = event.colno;
+        dispatch(payload);
+        return;
+      }
       if (eventTarget === targetWindow || !isRecord(eventTarget)) return;
       const tagName = safeString(eventTarget.tagName);
       const resourceUrl = readResourceUrl(eventTarget);
@@ -243,7 +184,7 @@ function ensureDispatcher(targetWindow: Window): ErrorDispatcherState {
       if (!isRecord(event)) return;
       const reason = event.reason;
       const payload = errorPayload(reason);
-      payload.reason = redactSensitiveText(safeString(reason) ?? '[unknown reason]');
+      payload.reason = redactUrlText(safeString(reason) ?? '[unknown reason]');
       dispatch(payload);
     } catch {
       // reason 结构异常时跳过本次 rejection。
@@ -253,21 +194,14 @@ function ensureDispatcher(targetWindow: Window): ErrorDispatcherState {
   const state = {
     subscribers,
     seenResources,
-    previousOnError,
     onError,
-    onResourceError,
     onUnhandledRejection,
   };
   DISPATCHERS.set(targetWindow, state);
   try {
-    targetWindow.onerror = onError;
+    targetWindow.addEventListener('error', onError, true);
   } catch {
-    // 只读 onerror 的宿主仍可使用 addEventListener 采集资源错误。
-  }
-  try {
-    targetWindow.addEventListener('error', onResourceError, true);
-  } catch {
-    // 资源错误能力缺失不影响其余错误路径。
+    // 错误事件能力缺失不影响 Promise rejection 采集。
   }
   try {
     targetWindow.addEventListener('unhandledrejection', onUnhandledRejection);
@@ -299,12 +233,7 @@ export class ErrorPlugin implements TrackerPlugin {
       if (state.subscribers.size > 0) return;
 
       try {
-        if (targetWindow.onerror === state.onError) targetWindow.onerror = state.previousOnError;
-      } catch {
-        // 继续移除其他监听器。
-      }
-      try {
-        targetWindow.removeEventListener('error', state.onResourceError, true);
+        targetWindow.removeEventListener('error', state.onError, true);
       } catch {
         // 继续移除其他监听器。
       }

@@ -11,6 +11,8 @@ coverage/
 .cache/
 .vite/
 .size-check-*/
+.local/
+.codex/
 .env
 .env.*
 !.env.example

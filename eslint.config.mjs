@@ -14,6 +14,7 @@ export default tseslint.config(
       '**/coverage/**',
       '**/.turbo/**',
       '**/build/**',
+      '.local/**',
       '*.min.js',
     ],
   },
@@ -34,7 +35,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ['scripts/**/*.mjs', 'commitlint.config.cjs'],
+    files: ['scripts/**/*.mjs', '**/*.cjs'],
     languageOptions: {
       globals: {
         console: 'readonly',
