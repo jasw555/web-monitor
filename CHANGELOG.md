@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-13
+
 ### Added
 
 - 新增可选 `@jasw/web-monitor/network` 插件，区分慢请求、持续无响应、真实超时、HTTP/网络失败和主动取消，并排除 SDK 内部上报。
