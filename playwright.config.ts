@@ -1,8 +1,6 @@
 import { defineConfig } from '@playwright/test';
 
-const channel = process.env['PLAYWRIGHT_CHANNEL'];
-
-/** 默认使用 CI 安装的 Chromium；本机可指定 chrome 或 msedge。 */
+/** 页面缓存恢复和离页上报测试需要完整 Chromium 的页面生命周期。 */
 export default defineConfig({
   testDir: './tests/browser',
   fullyParallel: false,
@@ -15,9 +13,9 @@ export default defineConfig({
   use: {
     baseURL: 'http://127.0.0.1:4179',
     headless: true,
+    channel: process.env['PLAYWRIGHT_CHANNEL'] || 'chromium',
     launchOptions: { ignoreDefaultArgs: ['--disable-back-forward-cache'] },
     trace: 'retain-on-failure',
-    ...(channel ? { channel } : {}),
   },
   webServer: {
     command: 'node node_modules/vite/bin/vite.js --config tests/browser/vite.config.ts',
